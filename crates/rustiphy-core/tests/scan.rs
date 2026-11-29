@@ -1,6 +1,6 @@
 use std::fs;
 
-use rustiphy_core::{CodeGraph, EdgeKind, communities, scan};
+use rustiphy_core::{CodeGraph, EdgeKind, scan};
 
 #[test]
 fn scans_supported_files_and_respects_gitignore() {
@@ -31,11 +31,49 @@ fn scans_supported_files_and_respects_gitignore() {
         g.graph().find_edge(entry, work).map(|e| g.graph()[e]),
         Some(EdgeKind::Calls)
     );
-    assert_eq!(communities(&g).len(), g.graph().node_count());
+    assert_eq!(g.communities().len(), g.graph().node_count());
 }
 
 #[test]
 fn missing_root_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     assert!(scan(&dir.path().join("nope")).is_err());
+}
+
+#[test]
+fn test_default_exclusions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for rel in [
+        "node_modules/pkg/index.js",
+        "target/debug/build.rs",
+        ".rustiphy/cache.rs",
+        ".venv/lib/site.py",
+        "venv/lib/site.py",
+        "src/__pycache__/m.py",
+        "src/keep.rs",
+    ] {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "fn x() {}").unwrap();
+    }
+    let (files, errors) = scan::source_files(root).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    let rels: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+    assert_eq!(rels, ["src/keep.rs"]);
+    assert!(scan::is_excluded("a/node_modules/b.js"));
+    assert!(!scan::is_excluded("src/targets.rs"));
+}
+
+#[test]
+fn is_indexable_follows_nested_gitignore() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("a/gen")).unwrap();
+    fs::write(root.join("a/.gitignore"), "gen/\n").unwrap();
+    fs::write(root.join("a/gen/out.rs"), "fn x() {}").unwrap();
+    fs::write(root.join("a/lib.rs"), "fn y() {}").unwrap();
+    assert!(scan::is_indexable(root, "a/lib.rs"));
+    assert!(!scan::is_indexable(root, "a/gen/out.rs"));
+    assert!(!scan::is_indexable(root, "a/missing.rs"));
 }

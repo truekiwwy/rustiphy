@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
 use tree_sitter::Node as Ts;
 
 use crate::lang::Lang;
@@ -11,7 +12,7 @@ const MAX_SIGNATURE_CHARS: usize = 240;
 
 /// Where a reference starts: a node of the same file, or a type named in a
 /// Rust `impl` block whose definition lives elsewhere.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefSource {
     Local(usize),
     Named(String),
@@ -19,12 +20,15 @@ pub enum RefSource {
 
 /// An unresolved reference. `hint` is the last segment of the receiver or
 /// module path (`auth` in `auth::verify`), used to disambiguate targets.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `member` marks a value receiver (`x.save()`) that may be an untyped local,
+/// as opposed to a path (`a::b`) or `self`/`this`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawRef {
     pub source: RefSource,
     pub kind: EdgeKind,
     pub target: String,
     pub hint: Option<String>,
+    pub member: bool,
 }
 
 /// Everything extracted from one file. `nodes[0]` is the file node and
@@ -38,7 +42,31 @@ pub struct FileFacts {
     pub refs: Vec<RawRef>,
 }
 
-type Target = (String, Option<String>);
+struct Target {
+    name: String,
+    hint: Option<String>,
+    member: bool,
+}
+
+impl Target {
+    fn path(name: &str, hint: Option<String>) -> Self {
+        Self {
+            name: name.to_owned(),
+            hint,
+            member: false,
+        }
+    }
+
+    fn into_ref(self, source: RefSource, kind: EdgeKind) -> RawRef {
+        RawRef {
+            source,
+            kind,
+            target: self.name,
+            hint: self.hint,
+            member: self.member,
+        }
+    }
+}
 
 enum Item {
     Def {
@@ -92,12 +120,22 @@ pub fn extract(path: &str, lang: Lang, src: &str) -> Option<FileFacts> {
         owner: None,
         in_type: false,
     }];
-    // Explicit stack: deeply nested trees (minified JS) would overflow recursion.
-    let mut stack = vec![(tree.root_node(), 0usize)];
+    // Single cursor walk in preorder, no recursion (minified JS nests deeply).
+    // `depth_scope[d]` is the scope of the nodes at depth `d` on the current path.
+    let mut cursor = tree.walk();
+    let mut depth_scope = vec![0usize];
 
-    while let Some((n, s)) = stack.pop() {
+    loop {
+        let n = cursor.node();
+        let s = *depth_scope.last().expect("root scope");
         let mut inner = s;
-        match classify(lang, n, src, &scopes[s]) {
+        let mut descend = true;
+        let item = if n.is_named() {
+            classify(lang, n, src, &scopes[s])
+        } else {
+            None
+        };
+        match item {
             Some(Item::Def {
                 kind,
                 name,
@@ -130,14 +168,11 @@ pub fn extract(path: &str, lang: Lang, src: &str) -> Option<FileFacts> {
                     hash: hash(&src[n.byte_range()]),
                 });
                 facts.contains.push((parent.node, idx));
-                facts
-                    .refs
-                    .extend(heritage.into_iter().map(|(kind, (target, hint))| RawRef {
-                        source: RefSource::Local(idx),
-                        kind,
-                        target,
-                        hint,
-                    }));
+                facts.refs.extend(
+                    heritage
+                        .into_iter()
+                        .map(|(kind, t)| t.into_ref(RefSource::Local(idx), kind)),
+                );
                 let owner = if kind.is_type_scope() {
                     Some(name)
                 } else {
@@ -157,14 +192,10 @@ pub fn extract(path: &str, lang: Lang, src: &str) -> Option<FileFacts> {
                     .nodes
                     .iter()
                     .position(|x| x.name == ty && x.kind.is_type_scope());
-                if let Some((target, hint)) = tr {
-                    facts.refs.push(RawRef {
-                        source: local
-                            .map_or_else(|| RefSource::Named(ty.clone()), RefSource::Local),
-                        kind: EdgeKind::Implements,
-                        target,
-                        hint,
-                    });
+                if let Some(t) = tr {
+                    let source =
+                        local.map_or_else(|| RefSource::Named(ty.clone()), RefSource::Local);
+                    facts.refs.push(t.into_ref(source, EdgeKind::Implements));
                 }
                 scopes.push(Scope {
                     node: local.unwrap_or(parent.node),
@@ -174,31 +205,30 @@ pub fn extract(path: &str, lang: Lang, src: &str) -> Option<FileFacts> {
                 });
                 inner = scopes.len() - 1;
             }
-            Some(Item::Call((target, hint))) => facts.refs.push(RawRef {
-                source: RefSource::Local(scopes[s].node),
-                kind: EdgeKind::Calls,
-                target,
-                hint,
-            }),
+            Some(Item::Call(t)) => facts
+                .refs
+                .push(t.into_ref(RefSource::Local(scopes[s].node), EdgeKind::Calls)),
             Some(Item::Imports(list)) => {
                 let source = scopes[s].node;
-                facts
-                    .refs
-                    .extend(list.into_iter().map(|(target, hint)| RawRef {
-                        source: RefSource::Local(source),
-                        kind: EdgeKind::Imports,
-                        target,
-                        hint,
-                    }));
-                continue;
+                facts.refs.extend(
+                    list.into_iter()
+                        .map(|t| t.into_ref(RefSource::Local(source), EdgeKind::Imports)),
+                );
+                descend = false;
             }
             None => {}
         }
-        let mut cursor = n.walk();
-        let children: Vec<Ts> = n.named_children(&mut cursor).collect();
-        stack.extend(children.into_iter().rev().map(|c| (c, inner)));
+        if descend && cursor.goto_first_child() {
+            depth_scope.push(inner);
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(facts);
+            }
+            depth_scope.pop();
+        }
     }
-    Some(facts)
 }
 
 /// blake3 hex digest.
@@ -285,10 +315,20 @@ fn target_of(f: Ts, src: &str, scope: &Scope) -> Option<Target> {
         }
         _ => return None,
     };
-    Some((
-        text(name, src).to_owned(),
-        recv.and_then(|r| receiver(r, src, scope)),
-    ))
+    let member = matches!(
+        f.kind(),
+        "field_expression" | "attribute" | "member_expression"
+    ) && recv.is_some_and(|r| !matches!(text(r, src), "self" | "this" | "cls"));
+    Some(Target {
+        name: text(name, src).to_owned(),
+        hint: recv.and_then(|r| receiver(r, src, scope)),
+        member,
+    })
+}
+
+/// Base types are named through modules (`mixins.M`, `ns.Base`), never through locals.
+fn heritage_of(f: Ts, src: &str, scope: &Scope) -> Option<Target> {
+    target_of(f, src, scope).map(|t| Target { member: false, ..t })
 }
 
 /// Last segment of a receiver or path; `self`-like receivers map to the enclosing type.
@@ -317,8 +357,8 @@ fn rust(n: Ts, src: &str, scope: &Scope) -> Option<Item> {
         "type_item" => NodeKind::Type,
         "mod_item" if field(n, "body").is_some() => NodeKind::Module,
         "impl_item" => {
-            let ty = target_of(field(n, "type")?, src, scope)?.0;
-            let tr = field(n, "trait").and_then(|t| target_of(t, src, scope));
+            let ty = target_of(field(n, "type")?, src, scope)?.name;
+            let tr = field(n, "trait").and_then(|t| heritage_of(t, src, scope));
             return Some(Item::Impl { ty, tr });
         }
         "call_expression" => return target_of(field(n, "function")?, src, scope).map(Item::Call),
@@ -334,11 +374,11 @@ fn rust(n: Ts, src: &str, scope: &Scope) -> Option<Item> {
 
 fn rust_use(n: Ts, src: &str, scope: &Scope, hint: Option<String>, out: &mut Vec<Target>) {
     match n.kind() {
-        "identifier" => out.push((text(n, src).to_owned(), hint)),
+        "identifier" => out.push(Target::path(text(n, src), hint)),
         "scoped_identifier" => {
             if let Some(name) = field(n, "name") {
                 let hint = field(n, "path").and_then(|p| receiver(p, src, scope));
-                out.push((text(name, src).to_owned(), hint));
+                out.push(Target::path(text(name, src), hint));
             }
         }
         "use_as_clause" => {
@@ -373,7 +413,7 @@ fn python(n: Ts, src: &str, scope: &Scope) -> Option<Item> {
                 heritage.extend(
                     named_children(bases)
                         .into_iter()
-                        .filter_map(|b| target_of(b, src, scope))
+                        .filter_map(|b| heritage_of(b, src, scope))
                         .map(|t| (EdgeKind::Inherits, t)),
                 );
             }
@@ -387,7 +427,7 @@ fn python(n: Ts, src: &str, scope: &Scope) -> Option<Item> {
                 .filter_map(|c| {
                     let segs = py_segments(c, src);
                     let (last, rest) = segs.split_last()?;
-                    Some((last.to_string(), rest.last().map(|s| s.to_string())))
+                    Some(Target::path(last, rest.last().map(|s| s.to_string())))
                 })
                 .collect();
             Some(Item::Imports(names))
@@ -401,7 +441,7 @@ fn python(n: Ts, src: &str, scope: &Scope) -> Option<Item> {
                 .filter_map(|c| {
                     py_segments(c, src)
                         .last()
-                        .map(|s| (s.to_string(), hint.clone()))
+                        .map(|s| Target::path(s, hint.clone()))
                 })
                 .collect();
             Some(Item::Imports(names))
@@ -493,7 +533,7 @@ fn js_heritage(n: Ts, src: &str, scope: &Scope) -> Vec<(EdgeKind, Target)> {
             out.extend(
                 targets
                     .into_iter()
-                    .filter_map(|t| target_of(t, src, scope))
+                    .filter_map(|t| heritage_of(t, src, scope))
                     .map(|t| (kind, t)),
             );
         }
@@ -513,12 +553,12 @@ fn js_import(n: Ts, src: &str) -> Option<Item> {
     {
         for c in named_children(clause) {
             match c.kind() {
-                "identifier" => out.push((text(c, src).to_owned(), hint.clone())),
+                "identifier" => out.push(Target::path(text(c, src), hint.clone())),
                 "named_imports" => out.extend(
                     named_children(c)
                         .into_iter()
                         .filter_map(|s| field(s, "name"))
-                        .map(|s| (text(s, src).to_owned(), hint.clone())),
+                        .map(|s| Target::path(text(s, src), hint.clone())),
                 ),
                 _ => {}
             }
@@ -821,5 +861,31 @@ const h = function () { g(); };
         let long = format!("fn f({}) {{}}", "a: u8, ".repeat(100));
         let s = &run("a.rs", &long).nodes[1].signature;
         assert!(s.ends_with("...") && s.chars().count() == MAX_SIGNATURE_CHARS + 3);
+    }
+
+    #[test]
+    fn member_flag_marks_value_receivers_only() {
+        let f = run(
+            "m.rs",
+            "struct A; impl A { fn go(&self, x: B) { x.save(); self.step(); A::new(); run(); } }\n\
+             struct C(Base);",
+        );
+        let calls: Vec<(&str, bool)> = f
+            .refs
+            .iter()
+            .filter(|r| r.kind == EdgeKind::Calls)
+            .map(|r| (r.target.as_str(), r.member))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("save", true),
+                ("step", false),
+                ("new", false),
+                ("run", false)
+            ]
+        );
+        let py = run("c.py", "class C(mixins.M):\n    pass\n");
+        assert!(py.refs.iter().all(|r| !r.member));
     }
 }

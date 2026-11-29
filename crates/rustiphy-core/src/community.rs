@@ -1,26 +1,32 @@
 //! Deterministic Louvain community detection on the undirected projection of the graph.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use petgraph::stable_graph::NodeIndex;
-use petgraph::visit::{EdgeRef, IntoEdgeReferences};
+use petgraph::visit::{EdgeRef, IntoEdgeReferences, NodeIndexable};
 
 use crate::graph::CodeGraph;
 
 const MAX_PASSES: usize = 64;
 
-/// Community label per node. Labels are dense, numbered by first appearance
-/// in node order, so identical graphs get identical labels.
-pub fn communities(g: &CodeGraph) -> HashMap<NodeIndex, u32> {
-    let order: Vec<NodeIndex> = g.graph().node_indices().collect();
-    let pos: HashMap<NodeIndex, usize> = order.iter().enumerate().map(|(i, &n)| (n, i)).collect();
-    let edges: Vec<(usize, usize, f64)> = g
-        .graph()
+/// Community label per node. Nodes are visited in id order and labels are
+/// numbered by first appearance, so the result depends only on graph content,
+/// not on insertion history.
+pub fn detect(g: &CodeGraph) -> HashMap<NodeIndex, u32> {
+    let graph = g.graph();
+    let order: Vec<NodeIndex> = g.nodes_by_id().collect();
+    let mut pos = vec![usize::MAX; graph.node_bound()];
+    for (i, n) in order.iter().enumerate() {
+        pos[n.index()] = i;
+    }
+    let mut edges: Vec<(usize, usize, f64)> = graph
         .edge_references()
         .filter(|e| e.source() != e.target())
-        .map(|e| (pos[&e.source()], pos[&e.target()], 1.0))
+        .map(|e| (pos[e.source().index()], pos[e.target().index()], 1.0))
         .collect();
-    order.into_iter().zip(louvain(pos.len(), &edges)).collect()
+    edges.sort_unstable_by_key(|&(a, b, _)| (a, b));
+    let labels = louvain(order.len(), &edges);
+    order.into_iter().zip(labels).collect()
 }
 
 /// Multi-level Louvain over `n` nodes. Returns one label per node.
@@ -36,12 +42,18 @@ pub fn louvain(n: usize, edges: &[(usize, usize, f64)]) -> Vec<u32> {
         for m in &mut membership {
             *m = comm[*m];
         }
-        let mut merged: BTreeMap<(usize, usize), f64> = BTreeMap::new();
-        for &(a, b, w) in &edges {
-            let (ca, cb) = (comm[a], comm[b]);
-            *merged.entry((ca.min(cb), ca.max(cb))).or_default() += w;
+        for e in &mut edges {
+            let (a, b) = (comm[e.0], comm[e.1]);
+            (e.0, e.1) = (a.min(b), a.max(b));
         }
-        edges = merged.into_iter().map(|((a, b), w)| (a, b, w)).collect();
+        edges.sort_unstable_by_key(|&(a, b, _)| (a, b));
+        edges.dedup_by(|cur, kept| {
+            let same = (cur.0, cur.1) == (kept.0, kept.1);
+            if same {
+                kept.2 += cur.2;
+            }
+            same
+        });
         size = count;
     }
     renumber(&membership)
@@ -53,12 +65,26 @@ pub fn louvain(n: usize, edges: &[(usize, usize, f64)]) -> Vec<u32> {
 
 /// One local-moving phase. Returns dense community ids and their count.
 fn one_level(n: usize, edges: &[(usize, usize, f64)]) -> (Vec<usize>, usize) {
-    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    // CSR adjacency: neighbours of `i` are `adj[start[i]..start[i + 1]]`, in edge order.
+    let mut start = vec![0usize; n + 1];
+    for &(a, b, _) in edges {
+        start[a + 1] += 1;
+        if a != b {
+            start[b + 1] += 1;
+        }
+    }
+    for i in 0..n {
+        start[i + 1] += start[i];
+    }
+    let mut fill = start.clone();
+    let mut adj = vec![(0usize, 0.0f64); start[n]];
     let mut degree = vec![0.0; n];
     for &(a, b, w) in edges {
-        adj[a].push((b, w));
+        adj[fill[a]] = (b, w);
+        fill[a] += 1;
         if a != b {
-            adj[b].push((a, w));
+            adj[fill[b]] = (a, w);
+            fill[b] += 1;
         }
         degree[a] += w;
         degree[b] += w;
@@ -75,7 +101,7 @@ fn one_level(n: usize, edges: &[(usize, usize, f64)]) -> (Vec<usize>, usize) {
     for _ in 0..MAX_PASSES {
         let mut moved = false;
         for i in 0..n {
-            for &(j, w) in &adj[i] {
+            for &(j, w) in &adj[start[i]..start[i + 1]] {
                 if j == i {
                     continue;
                 }
@@ -114,16 +140,21 @@ fn one_level(n: usize, edges: &[(usize, usize, f64)]) -> (Vec<usize>, usize) {
     renumber(&comm)
 }
 
+/// Dense relabeling by first appearance. Labels must be below `labels.len()`.
 fn renumber(labels: &[usize]) -> (Vec<usize>, usize) {
-    let mut map = HashMap::new();
+    let mut map = vec![usize::MAX; labels.len()];
+    let mut next = 0;
     let dense = labels
         .iter()
         .map(|&l| {
-            let next = map.len();
-            *map.entry(l).or_insert(next)
+            if map[l] == usize::MAX {
+                map[l] = next;
+                next += 1;
+            }
+            map[l]
         })
         .collect();
-    (dense, map.len())
+    (dense, next)
 }
 
 #[cfg(test)]
@@ -161,7 +192,7 @@ mod tests {
         )
         .unwrap();
         let g = CodeGraph::build(&[facts]);
-        let labels = communities(&g);
-        assert_eq!(labels.len(), g.graph().node_count());
+        assert_eq!(g.communities().len(), g.graph().node_count());
+        assert_eq!(detect(&g), *g.communities());
     }
 }

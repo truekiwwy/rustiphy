@@ -36,6 +36,16 @@ pub enum EdgeKind {
 }
 
 impl EdgeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Contains => "contains",
+            Self::Calls => "calls",
+            Self::Imports => "imports",
+            Self::Implements => "implements",
+            Self::Inherits => "inherits",
+        }
+    }
+
     /// Whether a reference of this kind may resolve to a node of `target` kind.
     pub fn accepts(self, target: NodeKind) -> bool {
         use NodeKind::*;

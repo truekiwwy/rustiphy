@@ -14,4 +14,27 @@ pub enum CoreError {
     TooLarge { path: PathBuf, limit: u64 },
     #[error("{path}: tree-sitter could not parse the file")]
     Parse { path: PathBuf },
+    #[error("index store: {0}")]
+    Store(Box<redb::Error>),
+    #[error("index record encoding: {0}")]
+    Codec(#[from] serde_json::Error),
 }
+
+macro_rules! store_error {
+    ($($t:ty),*) => {
+        $(impl From<$t> for CoreError {
+            fn from(e: $t) -> Self {
+                Self::Store(Box::new(e.into()))
+            }
+        })*
+    };
+}
+
+store_error!(
+    redb::Error,
+    redb::DatabaseError,
+    redb::TransactionError,
+    redb::TableError,
+    redb::StorageError,
+    redb::CommitError
+);

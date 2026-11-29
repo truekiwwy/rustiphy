@@ -1,0 +1,21 @@
+[package]
+name = "rustiphy-cli"
+description = "rustiphy command line: index, watch and serve a code graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rustiphy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+notify-debouncer-mini.workspace = true
+rustiphy-core.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

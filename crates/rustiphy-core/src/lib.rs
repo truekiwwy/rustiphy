@@ -7,11 +7,12 @@ pub mod graph;
 pub mod lang;
 pub mod model;
 pub mod scan;
+pub mod storage;
 
-pub use community::communities;
 pub use error::CoreError;
 pub use extract::{FileFacts, RawRef, RefSource, extract};
-pub use graph::CodeGraph;
+pub use graph::{CodeGraph, Delta, EdgeId, UpdateStats};
 pub use lang::Lang;
 pub use model::{EdgeKind, Node, NodeKind};
 pub use scan::{Scan, scan};
+pub use storage::GraphStore;
