@@ -2,6 +2,7 @@ mod bench;
 mod index;
 mod mcp;
 mod semantic;
+mod setup;
 mod view;
 mod watch;
 
@@ -93,6 +94,8 @@ enum Command {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+    /// Register the MCP server and the rustiphy skill with every AI agent on this machine.
+    Setup,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -114,7 +117,12 @@ impl From<Direction> for TraversalDirection {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    match Cli::parse().command {
+    let command = Cli::parse().command;
+    // `cargo install` runs no post-install step: the first launch of a version does it.
+    if !matches!(command, Command::Setup) {
+        setup::auto();
+    }
+    match command {
         Command::Build {
             path,
             semantic,
@@ -137,6 +145,7 @@ async fn main() -> Result<()> {
         } => query(&path, symbols, depth, budget, direction.into()),
         Command::Skeleton { file, focus } => skeleton(&file, &focus),
         Command::Bench { path } => bench::run(&path),
+        Command::Setup => setup::run(),
     }
 }
 

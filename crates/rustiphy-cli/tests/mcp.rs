@@ -19,6 +19,7 @@ impl Client {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rustiphy"))
             .arg("mcp")
             .arg(root)
+            .env("RUSTIPHY_NO_AUTO_SETUP", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

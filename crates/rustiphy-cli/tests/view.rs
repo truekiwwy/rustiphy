@@ -40,6 +40,7 @@ fn test_viewer_http_endpoints() {
         .arg("view")
         .arg(dir.path())
         .args(["--port", "0", "--no-open"])
+        .env("RUSTIPHY_NO_AUTO_SETUP", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

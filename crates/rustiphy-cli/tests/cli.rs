@@ -8,6 +8,7 @@ fn rustiphy(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rustiphy"))
         .args(args)
         .env_remove("RUSTIPHY_LLM_URL")
+        .env("RUSTIPHY_NO_AUTO_SETUP", "1")
         .output()
         .unwrap()
 }
