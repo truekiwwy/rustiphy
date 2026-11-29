@@ -1,8 +1,8 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rustiphy_compact::dsl::Summaries;
@@ -23,6 +23,8 @@ struct Mock {
     community_calls: AtomicUsize,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    /// Bodies of node summary requests, in arrival order.
+    prompts: Mutex<Vec<String>>,
 }
 
 impl Mock {
@@ -35,6 +37,7 @@ impl Mock {
             community_calls: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
+            prompts: Mutex::new(Vec::new()),
         });
         let served = mock.clone();
         tokio::spawn(async move {
@@ -97,6 +100,9 @@ impl Mock {
                 &self.node_calls
             };
             counter.fetch_add(1, Ordering::SeqCst);
+            if !community {
+                self.prompts.lock().unwrap().push(body.clone());
+            }
             tokio::time::sleep(self.delay).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             serde_json::json!({"choices": [{"message": {"role": "assistant", "content": format!("\"{ANSWER}\"\n")}}]})
@@ -138,9 +144,9 @@ async fn test_semantic_cache_deduplication() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write_repo(root, 4);
-    let (g, store) = index(root);
+    let (mut g, store) = index(root);
 
-    let first = enrich(&g, root, &store, &mock.config(4)).await.unwrap();
+    let first = enrich(&mut g, root, &store, &mock.config(4)).await.unwrap();
     assert_eq!(mock.nodes(), 4);
     assert_eq!((first.cached, first.summarized, first.failed), (0, 4, 0));
 
@@ -150,11 +156,9 @@ async fn test_semantic_cache_deduplication() {
         .replace("x + 1;", "x * 7;")
         .replace("pub fn stage_2", "// Hot path.\npub fn stage_2");
     fs::write(root.join("src/lib.rs"), src).unwrap();
-    let mut g = g;
-    let st = g.update_file(root, "src/lib.rs").unwrap();
-    store.apply(&g, &st).unwrap();
+    // No update_file here: enrich reconciles the graph with the disk itself.
 
-    let second = enrich(&g, root, &store, &mock.config(4)).await.unwrap();
+    let second = enrich(&mut g, root, &store, &mock.config(4)).await.unwrap();
     assert_eq!(
         mock.nodes(),
         5,
@@ -176,14 +180,14 @@ async fn test_graceful_fallback_when_llm_offline() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write_repo(root, 4);
-    let (g, store) = index(root);
+    let (mut g, store) = index(root);
     let nodes_before = g.graph().node_count();
     let cfg = LlmConfig {
         base_url: "http://127.0.0.1:1/v1".to_owned(),
         ..LlmConfig::default()
     };
     let started = Instant::now();
-    let st = enrich(&g, root, &store, &cfg).await.unwrap();
+    let st = enrich(&mut g, root, &store, &cfg).await.unwrap();
     assert!(st.offline);
     assert_eq!(st.summarized + st.failed, 0);
     assert!(
@@ -202,8 +206,8 @@ async fn test_concurrency_limit_respected() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write_repo(root, 10);
-    let (g, store) = index(root);
-    let st = enrich(&g, root, &store, &mock.config(2)).await.unwrap();
+    let (mut g, store) = index(root);
+    let st = enrich(&mut g, root, &store, &mock.config(2)).await.unwrap();
     assert_eq!(st.summarized, 10);
     assert_eq!(mock.nodes(), 10);
     assert_eq!(mock.max_in_flight.load(Ordering::SeqCst), 2);
@@ -215,8 +219,8 @@ async fn test_dsl_with_summaries_respects_token_budget() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write_repo(root, 12);
-    let (g, store) = index(root);
-    enrich(&g, root, &store, &mock.config(4)).await.unwrap();
+    let (mut g, store) = index(root);
+    enrich(&mut g, root, &store, &mock.config(4)).await.unwrap();
     let summaries = cached_summaries(&g, &store).unwrap();
 
     for budget in [150, 300, 800] {
@@ -248,4 +252,46 @@ async fn test_dsl_with_summaries_respects_token_budget() {
     );
     assert!(plain.dsl.contains("# NODES (id|kind|comm|loc|sig)\n"));
     assert!(!plain.dsl.contains(ANSWER));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_enrich_reconciles_before_prompt_and_scopes_model_cache() {
+    let mock = Mock::start(Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_repo(root, 4);
+    let (mut g, store) = index(root);
+    let model = |name: &str| LlmConfig {
+        model: Some(name.to_owned()),
+        ..mock.config(4)
+    };
+
+    enrich(&mut g, root, &store, &model("model-a"))
+        .await
+        .unwrap();
+    enrich(&mut g, root, &store, &model("model-a"))
+        .await
+        .unwrap();
+    assert_eq!(mock.nodes(), 4, "same model: all cached");
+    let second = enrich(&mut g, root, &store, &model("model-b"))
+        .await
+        .unwrap();
+    assert_eq!(mock.nodes(), 8, "a new model gets its own entries");
+    assert_eq!(second.cached, 0);
+
+    // Edited on disk only: the stale in-memory graph must not leak into the prompt.
+    let src = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    fs::write(root.join("src/lib.rs"), src.replace("x + 2;", "x - 99;")).unwrap();
+    enrich(&mut g, root, &store, &model("model-b"))
+        .await
+        .unwrap();
+    assert_eq!(mock.nodes(), 9);
+    let last = mock.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        last.contains("x - 99;") && !last.contains("x + 2;"),
+        "{last}"
+    );
+
+    let summaries = cached_summaries(&g, &store).unwrap();
+    assert_eq!(summaries.nodes.len(), 4, "summaries of the last model");
 }

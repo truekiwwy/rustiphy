@@ -144,6 +144,20 @@ impl GraphStore {
         Ok(())
     }
 
+    /// A META value, such as `semantic_model`.
+    pub fn meta(&self, key: &str) -> Result<Option<String>, CoreError> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(META)?;
+        Ok(table.get(key)?.map(|v| v.value().to_owned()))
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), CoreError> {
+        let txn = self.db.begin_write()?;
+        txn.open_table(META)?.insert(key, value)?;
+        txn.commit()?;
+        Ok(())
+    }
+
     /// Cached summaries for the given content hashes; missing keys are absent.
     pub fn semantic_get(&self, keys: &[[u8; 32]]) -> Result<HashMap<[u8; 32], String>, CoreError> {
         let txn = self.db.begin_read()?;

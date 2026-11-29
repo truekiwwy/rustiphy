@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-29T15:00:00Z",
+  "title": "Design System: rustiphy",
+  "extensions": {
+    "colorMeta": {
+      "cyanotype-ground": { "role": "neutral", "displayName": "Cyanotype Ground", "canonical": "#123d6a", "tonalRamp": ["#071a2e", "#0c2f53", "#0f355d", "#123d6a", "#2a5a8c", "#5d86b3", "#9dbde0", "#cfe2f7"] },
+      "slice-amber": { "role": "primary", "displayName": "Slice Amber", "canonical": "#f2c14e", "tonalRamp": ["#4a3000", "#6e4800", "#8a5600", "#9a6400", "#c98a00", "#e0a92a", "#f2c14e", "#fbe3a6"] },
+      "whiteprint-ground": { "role": "neutral", "displayName": "Whiteprint Paper", "canonical": "#f2f5f8", "tonalRamp": ["#1b3f73", "#4a6a96", "#8aa2c0", "#c3d0de", "#dde4ec", "#e8edf3", "#f2f5f8", "#fbfcfd"] },
+      "whiteprint-ink": { "role": "neutral", "displayName": "Whiteprint Ink", "canonical": "#1b3f73", "tonalRamp": ["#0b1d38", "#12305a", "#1b3f73", "#2d5590", "#4a6a96", "#7e98ba", "#b7c7dc", "#e6edf5"] }
+    },
+    "typographyMeta": {
+      "label": { "displayName": "Title-block label", "purpose": "Section heads, title-block field names, island titles. Uppercase, tracked 0.1em." },
+      "code": { "displayName": "Measurement", "purpose": "Ids, file:line, signatures, slice DSL and token counts, tabular figures." }
+    },
+    "shadows": [],
+    "motion": [
+      { "name": "dimension-travel", "value": "width 220ms cubic-bezier(0.16, 1, 0.3, 1)", "purpose": "The used share of the token dimension line moving to a new measurement. Disabled under prefers-reduced-motion." }
+    ],
+    "breakpoints": [
+      { "name": "stacked-inspector", "value": "1100px" },
+      { "name": "single-column", "value": "720px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The one primary action of a panel, such as Copy slice.",
+      "html": "<button class=\"ds-btn-primary\">Copy slice</button>",
+      "css": ".ds-btn-primary { background: #f2c14e; color: #10263f; border: 1px solid #f2c14e; border-radius: 3px; padding: 6px 12px; font: 600 14px system-ui, sans-serif; cursor: pointer; } .ds-btn-primary:focus-visible { outline: 2px solid #f2c14e; outline-offset: 2px; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Every other action: Copy command, Fit.",
+      "html": "<button class=\"ds-btn\">Copy command</button>",
+      "css": ".ds-btn { background: #0f355d; color: #cfe2f7; border: 1px solid rgba(207, 226, 247, 0.22); border-radius: 3px; padding: 6px 12px; font: 14px system-ui, sans-serif; cursor: pointer; } .ds-btn:hover { border-color: #cfe2f7; } .ds-btn:focus-visible { outline: 2px solid #f2c14e; outline-offset: 2px; }"
+    },
+    {
+      "name": "Search Field",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "The front door of the rail.",
+      "html": "<input class=\"ds-field\" type=\"search\" placeholder=\"Search symbols  ( / )\">",
+      "css": ".ds-field { background: #0c2f53; color: #cfe2f7; border: 1px solid rgba(207, 226, 247, 0.22); border-radius: 3px; padding: 8px 10px; font: 14px system-ui, sans-serif; caret-color: #f2c14e; } .ds-field::placeholder { color: #9dbde0; } .ds-field:hover { border-color: #9dbde0; } .ds-field:focus-visible { outline: 2px solid #f2c14e; outline-offset: 2px; }"
+    },
+    {
+      "name": "Title Block",
+      "kind": "custom",
+      "refersTo": "title-block",
+      "description": "The inspector's identity table, ruled like a drawing title block.",
+      "html": "<table class=\"ds-title\"><tr><th>Kind</th><td>fn</td></tr><tr><th>Location</th><td>src/auth.rs:42-78</td></tr></table>",
+      "css": ".ds-title { border-collapse: collapse; color: #cfe2f7; background: #0f355d; } .ds-title th, .ds-title td { border: 1px solid rgba(207, 226, 247, 0.22); padding: 6px 8px; text-align: left; } .ds-title th { font: 650 10.5px system-ui, sans-serif; text-transform: uppercase; letter-spacing: 0.1em; color: #9dbde0; } .ds-title td { font: 12px ui-monospace, Consolas, monospace; }"
+    },
+    {
+      "name": "Dimension Line",
+      "kind": "custom",
+      "refersTo": "dimension-line",
+      "description": "The token budget as a drafting dimension: exact count above, used share in amber.",
+      "html": "<div class=\"ds-dim\"><span class=\"ds-dim-count\">699 / 1500 tokens</span><div class=\"ds-dim-line\"><i style=\"width:46.6%\"></i></div></div>",
+      "css": ".ds-dim { width: 320px; color: #cfe2f7; font: 12px ui-monospace, Consolas, monospace; text-align: center; } .ds-dim-line { position: relative; height: 6px; margin-top: 6px; border-left: 1px solid #9dbde0; border-right: 1px solid #9dbde0; background: linear-gradient(#cfe2f7, #cfe2f7) center / 100% 1px no-repeat; } .ds-dim-line i { position: absolute; left: 0; top: 0; height: 6px; background: #f2c14e; transition: width 220ms cubic-bezier(0.16, 1, 0.3, 1); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Measured Drawing",
+    "overview": "rustiphy shows a repository the way a draughtsman shows a part: on a drawing sheet, in one line weight, with every quantity that matters dimensioned. The dark scheme is a cyanotype, the light scheme its diazo successor, the whiteprint. Both carry the same single amber, reserved for what an AI agent actually receives.",
+    "keyCharacteristics": [
+      "One line weight (1px) for every rule, border, grid line and control track.",
+      "Amber means \"in the agent's slice or selected\", never decoration.",
+      "Communities are islands separated by ground alone, at fixed positions.",
+      "Measurements (ids, locations, signatures, token counts) are set in monospace with tabular figures."
+    ],
+    "rules": [
+      { "name": "The Reserved Amber Rule", "body": "Amber marks the selection and the slice and nothing else. If a third meaning needs colour, it is not amber.", "section": "colors" },
+      { "name": "The Two Inks Rule", "body": "Each scheme has one ground and one ink; hierarchy comes from tone steps and weight, not from new hues.", "section": "colors" },
+      { "name": "The Measured Mono Rule", "body": "Monospace is for values an agent or a developer would copy or compare: ids, locations, signatures, counts. Never for decoration.", "section": "typography" },
+      { "name": "The Fixed Registration Rule", "body": "A node keeps its position across reloads and filters. Change what is shown, never where it is.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do keep every rule, border, track and grid line at 1px.",
+      "Do reserve amber for the selection and the slice.",
+      "Do set ids, locations, signatures and token counts in monospace with tabular figures.",
+      "Do keep node positions fixed when filters change.",
+      "Do show an exact count or no count: \"-\" while measuring."
+    ],
+    "donts": [
+      "Don't add shadows, gradients, glow or blur.",
+      "Don't use a warm cream paper for the light scheme.",
+      "Don't draw every edge at once; edges appear around the selection only.",
+      "Don't put labels above headings or invent decorative section numbers."
+    ]
+  }
+}

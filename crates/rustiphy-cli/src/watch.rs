@@ -1,16 +1,16 @@
 //! `rustiphy watch`: load or build the index, then apply file changes as they happen.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use notify_debouncer_mini::new_debouncer;
 use notify_debouncer_mini::notify::RecursiveMode;
-use rustiphy_core::scan::{self, is_excluded, relative, source_files};
+use rustiphy_core::scan;
+use rustiphy_core::{CodeGraph, GraphStore, reconcile, sync_path};
 
-use crate::index::{reconcile, repo_root};
-use rustiphy_core::{CodeGraph, GraphStore, Lang};
+use crate::index::repo_root;
 
 const DEBOUNCE: Duration = Duration::from_millis(100);
 
@@ -23,7 +23,7 @@ pub async fn run(path: &Path) -> Result<()> {
     let started = Instant::now();
     let mut graph = match store.load_graph()? {
         Some(mut g) => {
-            let changed = reconcile(&mut g, &store, &root)?;
+            let changed = reconcile(&mut g, Some(&store), &root)?;
             println!(
                 "[watch] loaded index ({} files), {changed} changed while stopped, in {}",
                 g.files().count(),
@@ -66,16 +66,11 @@ pub async fn run(path: &Path) -> Result<()> {
             _ = &mut ctrl_c => break,
             batch = rx.recv() => match batch {
                 Some(Ok(events)) => {
-                    let paths: BTreeSet<String> = events
-                        .into_iter()
-                        .filter(|e| e.path.starts_with(&root))
-                        .map(|e| relative(&root, &e.path))
-                        // Excluded dirs include .rustiphy, so our own writes never loop back.
-                        .filter(|rel| !rel.is_empty() && !is_excluded(rel))
-                        .collect();
-                    for rel in paths {
-                        if let Err(e) = sync(&mut graph, &store, &root, &rel) {
-                            eprintln!("[watch] error on {rel}: {e:#}");
+                    let paths: BTreeSet<PathBuf> = events.into_iter().map(|e| e.path).collect();
+                    for path in paths {
+                        match sync_path(&mut graph, Some(&store), &root, &path) {
+                            Ok(done) => done.iter().for_each(|f| println!("[watch] {}", f.describe())),
+                            Err(e) => eprintln!("[watch] error on {}: {e:#}", path.display()),
                         }
                     }
                 }
@@ -87,54 +82,6 @@ pub async fn run(path: &Path) -> Result<()> {
     drop(debouncer);
     store.flush().context("cannot flush the index")?;
     println!("[watch] index saved, stopped");
-    Ok(())
-}
-
-/// Applies one changed path, which may be a file or a whole directory.
-fn sync(graph: &mut CodeGraph, store: &GraphStore, root: &Path, rel: &str) -> Result<()> {
-    let abs = root.join(rel);
-    let prefix = format!("{rel}/");
-    let targets: Vec<String> = if abs.is_dir() {
-        // A directory created or moved in brings files that get no event of their own.
-        source_files(root)?
-            .0
-            .into_iter()
-            .map(|f| f.rel)
-            .filter(|r| r.starts_with(&prefix))
-            .collect()
-    } else if !abs.exists() {
-        graph
-            .files()
-            .filter(|p| *p == rel || p.starts_with(&prefix))
-            .map(str::to_owned)
-            .collect()
-    } else if Lang::from_path(&abs).is_some() {
-        vec![rel.to_owned()]
-    } else {
-        Vec::new()
-    };
-    for rel in targets {
-        let started = Instant::now();
-        let st = graph.update_file(root, &rel)?;
-        if st.is_unchanged() {
-            continue;
-        }
-        store.apply(graph, &st)?;
-        let verb = if graph.has_file(&rel) {
-            "updated"
-        } else {
-            "removed"
-        };
-        println!(
-            "[watch] {verb} {rel} (+{} ~{} -{} nodes, +{} -{} edges) in {}",
-            st.nodes_added,
-            st.nodes_changed,
-            st.nodes_removed,
-            st.edges_added,
-            st.edges_removed,
-            ms(started)
-        );
-    }
     Ok(())
 }
 

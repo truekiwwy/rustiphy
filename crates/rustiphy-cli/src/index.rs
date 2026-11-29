@@ -1,11 +1,10 @@
 //! Getting an up-to-date graph for a repository.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rustiphy_core::scan::{scan, source_files};
-use rustiphy_core::{CodeGraph, GraphStore};
+use rustiphy_core::scan::scan;
+use rustiphy_core::{CodeGraph, GraphStore, reconcile};
 
 pub fn repo_root(path: &Path) -> Result<PathBuf> {
     let root =
@@ -29,7 +28,7 @@ pub fn load(root: &Path) -> Result<(CodeGraph, Option<GraphStore>)> {
         match GraphStore::open_or_create(&db) {
             Ok(store) => {
                 if let Some(mut g) = store.load_graph()? {
-                    reconcile(&mut g, &store, root)?;
+                    reconcile(&mut g, Some(&store), root)?;
                     return Ok((g, Some(store)));
                 }
             }
@@ -39,28 +38,4 @@ pub fn load(root: &Path) -> Result<(CodeGraph, Option<GraphStore>)> {
     }
     let scan = scan(root)?;
     Ok((CodeGraph::build(&scan.files), None))
-}
-
-/// Re-checks every file against its stored hash and persists what changed.
-pub fn reconcile(graph: &mut CodeGraph, store: &GraphStore, root: &Path) -> Result<usize> {
-    let (files, _) = source_files(root)?;
-    let on_disk: BTreeSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
-    let gone: Vec<String> = graph
-        .files()
-        .filter(|p| !on_disk.contains(p))
-        .map(str::to_owned)
-        .collect();
-    let mut changed = 0;
-    for rel in on_disk
-        .iter()
-        .copied()
-        .chain(gone.iter().map(String::as_str))
-    {
-        let st = graph.update_file(root, rel)?;
-        if !st.is_unchanged() {
-            store.apply(graph, &st)?;
-            changed += 1;
-        }
-    }
-    Ok(changed)
 }

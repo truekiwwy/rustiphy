@@ -1,6 +1,8 @@
 mod bench;
 mod index;
+mod mcp;
 mod semantic;
+mod view;
 mod watch;
 
 use std::path::{Path, PathBuf};
@@ -41,6 +43,22 @@ enum Command {
         path: PathBuf,
         #[command(flatten)]
         llm: semantic::LlmArgs,
+    },
+    /// Serve the code graph to AI agents over MCP (stdio), kept current as files change.
+    Mcp {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// Explore the code graph in a local web page.
+    View {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// First port to try; the next free one is used if taken, 0 picks any.
+        #[arg(long, default_value_t = 7842)]
+        port: u16,
+        /// Do not open a browser.
+        #[arg(long)]
+        no_open: bool,
     },
     /// Keep the index of a repository up to date as files change.
     Watch {
@@ -103,6 +121,12 @@ async fn main() -> Result<()> {
             llm,
         } => semantic::build(&path, semantic, &llm).await,
         Command::Enrich { path, llm } => semantic::enrich_index(&path, &llm).await,
+        Command::Mcp { path } => mcp::run(&path).await,
+        Command::View {
+            path,
+            port,
+            no_open,
+        } => view::run(&path, port, !no_open).await,
         Command::Watch { path } => watch::run(&path).await,
         Command::Query {
             symbols,

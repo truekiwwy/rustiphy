@@ -6,10 +6,10 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::Args;
 use rustiphy_core::scan::scan;
-use rustiphy_core::{CodeGraph, GraphStore};
+use rustiphy_core::{CodeGraph, GraphStore, reconcile};
 use rustiphy_llm::{LlmConfig, enrich};
 
-use crate::index::{reconcile, repo_root};
+use crate::index::repo_root;
 
 /// LLM settings; unset flags fall back to `RUSTIPHY_LLM_*` variables, then local defaults.
 #[derive(Args)]
@@ -44,9 +44,9 @@ pub async fn build(path: &Path, semantic: bool, llm: &LlmArgs) -> Result<()> {
     let root = repo_root(path)?;
     let started = Instant::now();
     let store = open(&root)?;
-    let g = match store.load_graph()? {
+    let mut g = match store.load_graph()? {
         Some(mut g) => {
-            let changed = reconcile(&mut g, &store, &root)?;
+            let changed = reconcile(&mut g, Some(&store), &root)?;
             println!(
                 "[build] index up to date ({changed} files changed) in {:.1} ms",
                 ms(started)
@@ -71,7 +71,7 @@ pub async fn build(path: &Path, semantic: bool, llm: &LlmArgs) -> Result<()> {
         }
     };
     if semantic {
-        summarize(&g, &root, &store, &llm.config()).await?;
+        summarize(&mut g, &root, &store, &llm.config()).await?;
     }
     Ok(())
 }
@@ -83,8 +83,7 @@ pub async fn enrich_index(path: &Path, llm: &LlmArgs) -> Result<()> {
     let mut g = store
         .load_graph()?
         .with_context(|| format!("no index in {}, run `rustiphy build` first", root.display()))?;
-    reconcile(&mut g, &store, &root)?;
-    summarize(&g, &root, &store, &llm.config()).await
+    summarize(&mut g, &root, &store, &llm.config()).await
 }
 
 fn open(root: &Path) -> Result<GraphStore> {
@@ -97,7 +96,13 @@ fn open(root: &Path) -> Result<GraphStore> {
     })
 }
 
-async fn summarize(g: &CodeGraph, root: &Path, store: &GraphStore, cfg: &LlmConfig) -> Result<()> {
+/// Reconciles the graph with the disk first (inside `enrich`), then summarizes.
+async fn summarize(
+    g: &mut CodeGraph,
+    root: &Path,
+    store: &GraphStore,
+    cfg: &LlmConfig,
+) -> Result<()> {
     let started = Instant::now();
     let st = enrich(g, root, store, cfg).await?;
     if st.offline {

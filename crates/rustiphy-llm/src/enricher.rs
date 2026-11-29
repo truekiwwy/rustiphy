@@ -1,5 +1,5 @@
-//! Summaries for nodes and communities, keyed by content hash so that only
-//! changed code ever reaches the model.
+//! Summaries for nodes and communities, keyed by model and content hash so
+//! that only changed code, or a new model, ever reaches the server.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::path::Path;
 use petgraph::stable_graph::NodeIndex;
 use rustiphy_compact::dsl::{self, Summaries};
 use rustiphy_core::scan::read_source;
-use rustiphy_core::{CodeGraph, GraphStore, Node, NodeKind};
+use rustiphy_core::{CodeGraph, GraphStore, Node, NodeKind, reconcile};
 use tokio::task::JoinSet;
 
 use crate::client::{LlmClient, LlmConfig};
@@ -24,6 +24,8 @@ const MAX_COMMUNITY_MEMBERS: usize = 40;
 const MIN_COMMUNITY_MEMBERS: usize = 3;
 /// Results are written to the cache in batches of this size.
 const BATCH: usize = 32;
+/// META key naming the model whose summaries `cached_summaries` returns.
+pub const MODEL_META_KEY: &str = "semantic_model";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EnrichStats {
@@ -37,10 +39,12 @@ pub struct EnrichStats {
     pub communities_summarized: usize,
 }
 
-/// Summarizes every non-trivial node and community whose hash is not cached
-/// yet. Returns `offline` instead of an error when no server is reachable.
+/// Summarizes every non-trivial node and community whose key is not cached
+/// yet. The graph is first reconciled with the disk, so the code sent in a
+/// prompt is exactly the code its hash describes. Returns `offline` instead of
+/// an error when no server is reachable.
 pub async fn enrich(
-    g: &CodeGraph,
+    g: &mut CodeGraph,
     root: &Path,
     store: &GraphStore,
     cfg: &LlmConfig,
@@ -50,12 +54,16 @@ pub async fn enrich(
         st.offline = true;
         return Ok(st);
     };
+    reconcile(g, Some(store), root)?;
+    let model = client.model().to_owned();
+    store.set_meta(MODEL_META_KEY, &model)?;
+    let g: &CodeGraph = g;
     let graph = g.graph();
 
     // Identical definitions share a hash, so they share one request.
     let mut nodes: BTreeMap<[u8; 32], NodeIndex> = BTreeMap::new();
     for ix in g.nodes_by_id() {
-        match key(&graph[ix]).filter(|_| worth_summarizing(&graph[ix])) {
+        match node_key(&model, &graph[ix]).filter(|_| worth_summarizing(&graph[ix])) {
             Some(k) => {
                 nodes.entry(k).or_insert(ix);
             }
@@ -78,7 +86,7 @@ pub async fn enrich(
     st.failed += failed;
 
     let labels = dsl::community_labels(g);
-    let communities = community_keys(g);
+    let communities = community_keys(&model, g);
     let keys: Vec<[u8; 32]> = communities.values().map(|(k, _)| *k).collect();
     let cached = store.semantic_get(&keys)?;
     st.communities_cached = cached.len();
@@ -95,12 +103,15 @@ pub async fn enrich(
     Ok(st)
 }
 
-/// Summaries already in the cache for this graph. Never touches the network.
+/// Summaries cached for this graph by the last model used. Never touches the network.
 pub fn cached_summaries(g: &CodeGraph, store: &GraphStore) -> Result<Summaries, LlmError> {
+    let Some(model) = store.meta(MODEL_META_KEY)? else {
+        return Ok(Summaries::default());
+    };
     let graph = g.graph();
     let node_keys: Vec<(NodeIndex, [u8; 32])> = g
         .nodes_by_id()
-        .filter_map(|ix| Some((ix, key(&graph[ix])?)))
+        .filter_map(|ix| Some((ix, node_key(&model, &graph[ix])?)))
         .collect();
     let keys: Vec<[u8; 32]> = node_keys.iter().map(|(_, k)| *k).collect();
     let found = store.semantic_get(&keys)?;
@@ -108,7 +119,7 @@ pub fn cached_summaries(g: &CodeGraph, store: &GraphStore) -> Result<Summaries, 
         .into_iter()
         .filter_map(|(ix, k)| Some((graph[ix].id.clone(), found.get(&k)?.clone())))
         .collect();
-    let communities = community_keys(g);
+    let communities = community_keys(&model, g);
     let keys: Vec<[u8; 32]> = communities.values().map(|(k, _)| *k).collect();
     let found = store.semantic_get(&keys)?;
     let communities = communities
@@ -118,9 +129,9 @@ pub fn cached_summaries(g: &CodeGraph, store: &GraphStore) -> Result<Summaries, 
     Ok(Summaries { nodes, communities })
 }
 
-/// Content hash of a community: its members' ids and hashes, sorted. Prefixed
-/// so it can never collide with a node hash.
-pub fn community_keys(g: &CodeGraph) -> BTreeMap<u32, ([u8; 32], Vec<NodeIndex>)> {
+/// Cache key of a community: the model plus its members' ids and hashes, in id
+/// order. Prefixed so it can never collide with a node key.
+pub fn community_keys(model: &str, g: &CodeGraph) -> BTreeMap<u32, ([u8; 32], Vec<NodeIndex>)> {
     let graph = g.graph();
     let mut members: BTreeMap<u32, Vec<NodeIndex>> = BTreeMap::new();
     for ix in g.nodes_by_id() {
@@ -133,6 +144,8 @@ pub fn community_keys(g: &CodeGraph) -> BTreeMap<u32, ([u8; 32], Vec<NodeIndex>)
         .map(|(c, ixs)| {
             let mut h = blake3::Hasher::new();
             h.update(b"rustiphy-community\0");
+            h.update(model.as_bytes());
+            h.update(b"\0");
             for &ix in &ixs {
                 h.update(graph[ix].id.as_bytes());
                 h.update(b"\0");
@@ -148,8 +161,15 @@ pub fn community_keys(g: &CodeGraph) -> BTreeMap<u32, ([u8; 32], Vec<NodeIndex>)
         .collect()
 }
 
-fn key(n: &Node) -> Option<[u8; 32]> {
-    blake3::Hash::from_hex(&n.hash).ok().map(|h| *h.as_bytes())
+/// `blake3(model \0 definition hash)`: equivalent to hashing the definition
+/// bytes, since the definition hash already identifies them.
+fn node_key(model: &str, n: &Node) -> Option<[u8; 32]> {
+    let definition = blake3::Hash::from_hex(&n.hash).ok()?;
+    let mut h = blake3::Hasher::new();
+    h.update(model.as_bytes());
+    h.update(b"\0");
+    h.update(definition.as_bytes());
+    Some(*h.finalize().as_bytes())
 }
 
 fn worth_summarizing(n: &Node) -> bool {

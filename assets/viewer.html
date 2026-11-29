@@ -1,0 +1,1034 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rustiphy view</title>
+<style>
+:root {
+  color-scheme: dark light;
+  --ground: #123d6a;
+  --panel: #0f355d;
+  --line: #cfe2f7;
+  --muted: #9dbde0;
+  --seam: rgba(207, 226, 247, 0.22);
+  --grid-minor: rgba(207, 226, 247, 0.05);
+  --grid-major: rgba(207, 226, 247, 0.10);
+  --node: #cfe2f7;
+  --accent: #f2c14e;
+  --accent-ink: #f2c14e;
+  --on-accent: #10263f;
+  --field: #0c2f53;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --ground: #f2f5f8;
+    --panel: #e8edf3;
+    --line: #1b3f73;
+    --muted: #4a6a96;
+    --seam: rgba(27, 63, 115, 0.22);
+    --grid-minor: rgba(27, 63, 115, 0.05);
+    --grid-major: rgba(27, 63, 115, 0.10);
+    --node: #1b3f73;
+    --accent: #9a6400;
+    --accent-ink: #8a5600;
+    --on-accent: #ffffff;
+    --field: #fbfcfd;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--ground);
+  color: var(--line);
+  font: 14px/1.45 var(--sans);
+  caret-color: var(--accent);
+  scrollbar-color: var(--seam) transparent;
+}
+::selection { background: var(--accent); color: var(--on-accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button, input, select { font: inherit; color: inherit; }
+.app {
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr) 390px;
+  height: 100vh;
+}
+.rail, .inspector {
+  background: var(--panel);
+  overflow-y: auto;
+  min-height: 0;
+}
+.rail { border-right: 1px solid var(--seam); padding: 18px 16px 24px; }
+.inspector { border-left: 1px solid var(--seam); padding: 18px 18px 28px; }
+h1 { font-size: 15px; font-weight: 650; margin: 0; letter-spacing: 0.01em; }
+h2 {
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+  margin: 26px 0 8px;
+}
+.stats { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+.field {
+  width: 100%;
+  min-width: 0;
+  background: var(--field);
+  border: 1px solid var(--seam);
+  border-radius: 3px;
+  padding: 8px 10px;
+}
+.field::placeholder { color: var(--muted); }
+.field:hover { border-color: var(--muted); }
+.search { margin-top: 18px; }
+.filters { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+.filters label { font-size: 11px; color: var(--muted); display: grid; gap: 4px; min-width: 0; }
+details.hubs > summary {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+  margin: 26px 0 8px;
+}
+.filters .wide { grid-column: 1 / -1; }
+.filters select { font-size: 13px; }
+ul.rows { list-style: none; margin: 0; padding: 0; }
+.rows li { border-bottom: 1px solid var(--seam); }
+.rows button {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  column-gap: 8px;
+  row-gap: 1px;
+  align-items: baseline;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 0;
+  padding: 6px 4px;
+  cursor: pointer;
+}
+.rows button:hover, .rows button[aria-selected="true"] { background: var(--seam); }
+.rows .kind { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.rows .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rows .meta { font-family: var(--mono); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rows .sub { grid-column: 2 / -1; font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
+.stage { position: relative; min-width: 0; min-height: 0; }
+canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+canvas.dragging { cursor: grabbing; }
+.overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  pointer-events: none;
+  padding: 24px;
+  text-align: center;
+}
+.tip {
+  position: absolute;
+  pointer-events: none;
+  background: var(--panel);
+  border: 1px solid var(--seam);
+  padding: 4px 8px;
+  font: 12px var(--mono);
+  white-space: nowrap;
+  display: none;
+}
+.toolbar { position: absolute; right: 14px; bottom: 14px; display: flex; gap: 6px; }
+.btn {
+  background: var(--panel);
+  border: 1px solid var(--seam);
+  border-radius: 3px;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+.btn:hover { border-color: var(--line); }
+.btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
+.btn:disabled { opacity: 0.5; cursor: default; }
+.notice { position: absolute; left: 14px; bottom: 14px; color: var(--muted); font-size: 12px; max-width: 50%; }
+.titleblock { width: 100%; border-collapse: collapse; border: 1px solid var(--seam); }
+.titleblock th, .titleblock td { border: 1px solid var(--seam); padding: 6px 8px; vertical-align: top; text-align: left; }
+.titleblock th {
+  width: 88px;
+  font-size: 10.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+}
+.titleblock td { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.symbol-name { font-size: 18px; font-weight: 650; margin: 0 0 12px; overflow-wrap: anywhere; }
+.sig {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--seam);
+  padding: 10px;
+  margin: 0;
+}
+.summary { margin: 0; }
+.summary.none { color: var(--muted); font-size: 13px; }
+.slice-controls { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: center; }
+.slice-controls label { font-size: 12px; color: var(--muted); }
+.slice-controls input[type="range"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  height: 18px;
+  background: transparent;
+  cursor: pointer;
+}
+.slice-controls input[type="range"]::-webkit-slider-runnable-track { height: 1px; background: var(--line); }
+.slice-controls input[type="range"]::-moz-range-track { height: 1px; background: var(--line); }
+.slice-controls input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 3px;
+  height: 14px;
+  margin-top: -6.5px;
+  background: var(--accent);
+  border: 0;
+  border-radius: 0;
+}
+.slice-controls input[type="range"]::-moz-range-thumb { width: 3px; height: 14px; background: var(--accent); border: 0; border-radius: 0; }
+.readout { font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; min-width: 4ch; text-align: right; }
+.dimension { margin: 14px 0 6px; }
+.dimension svg { display: block; width: 100%; height: 46px; overflow: visible; }
+.dimension .dim-line { stroke: var(--line); stroke-width: 1; }
+.dimension .dim-ext { stroke: var(--muted); stroke-width: 1; }
+.dimension .used { fill: var(--accent); width: 0; transition: width 220ms cubic-bezier(0.16, 1, 0.3, 1); }
+.dimension .tip-mark { fill: var(--line); }
+.dimension text { fill: var(--line); font: 12px var(--mono); font-variant-numeric: tabular-nums; }
+.dimension .under { fill: var(--muted); }
+@media (prefers-reduced-motion: reduce) { .dimension .used { transition: none; } }
+pre.dsl {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  border: 1px solid var(--seam);
+  padding: 10px;
+  margin: 10px 0 0;
+  max-height: 340px;
+  overflow: auto;
+  white-space: pre;
+}
+.actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.empty p { color: var(--muted); margin: 6px 0; }
+kbd {
+  font-family: var(--mono);
+  font-size: 11px;
+  border: 1px solid var(--seam);
+  border-radius: 3px;
+  padding: 0 5px;
+}
+.error { color: var(--accent-ink); }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-width: 1100px) {
+  .app { grid-template-columns: 260px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; height: auto; min-height: 100vh; }
+  .stage, .rail { height: min(70vh, 720px); }
+  .inspector { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--seam); }
+}
+.rail, .inspector, .stage { min-width: 0; }
+@media (max-width: 720px) {
+  .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; }
+  .rail { border-right: 0; border-bottom: 1px solid var(--seam); }
+  .rail { height: auto; }
+  .stage { height: min(60vh, 560px); }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="rail" aria-label="Search and filters">
+    <h1 id="repo">rustiphy</h1>
+    <div class="stats" id="stats">Loading graph</div>
+    <div class="search">
+      <label class="visually-hidden" for="q">Search symbols</label>
+      <input id="q" class="field" type="search" placeholder="Search symbols  ( / )" autocomplete="off" spellcheck="false"
+             role="combobox" aria-controls="results" aria-expanded="false">
+      <ul class="rows" id="results" role="listbox" aria-label="Search results"></ul>
+    </div>
+    <div class="filters">
+      <label>Kind
+        <select id="kind" class="field">
+          <option value="">All kinds</option>
+        </select>
+      </label>
+      <label>Shown
+        <select id="scope" class="field">
+          <option value="dim">Dim others</option>
+          <option value="hide">Hide others</option>
+        </select>
+      </label>
+      <label class="wide">Community
+        <select id="community" class="field">
+          <option value="">All communities</option>
+        </select>
+      </label>
+    </div>
+    <details class="hubs" id="hubs-box" open>
+      <summary>Hubs</summary>
+      <ul class="rows" id="hubs" aria-label="Most connected symbols"></ul>
+    </details>
+  </aside>
+
+  <main class="stage" id="stage">
+    <canvas id="canvas" aria-label="Code graph: communities as islands, click a symbol to inspect it"></canvas>
+    <div class="overlay" id="overlay">Loading graph</div>
+    <div class="tip" id="tip"></div>
+    <div class="notice" id="notice"></div>
+    <div class="toolbar">
+      <button class="btn" id="fit" type="button" title="Fit the graph (0)">Fit</button>
+    </div>
+  </main>
+
+  <aside class="inspector" id="inspector" aria-label="Inspector" aria-live="polite">
+    <div class="empty">
+      <h2 style="margin-top:0">Inspector</h2>
+      <p>Search a symbol or click one on the drawing to see where it lives, what calls it, and the exact slice an agent receives.</p>
+      <p><kbd>/</kbd> search &nbsp; <kbd>Esc</kbd> clear &nbsp; <kbd>0</kbd> fit</p>
+    </div>
+  </aside>
+</div>
+
+<script>
+"use strict";
+const KINDS = ["fn", "method", "struct", "class", "enum", "trait", "iface", "type", "mod", "file"];
+const TYPE_KINDS = new Set(["struct", "class", "enum", "trait", "iface", "type"]);
+const SPACING = 6;
+const GOLDEN = 2.399963229728653;
+const LARGE_GRAPH = 15000;
+
+const $ = (id) => document.getElementById(id);
+const canvas = $("canvas");
+const ctx = canvas.getContext("2d");
+const state = {
+  data: null, nodes: [], out: [], inc: [], degree: [], x: null, y: null, islands: [],
+  byId: new Map(), commLabel: new Map(), visible: null,
+  selected: -1, hover: -1, slice: new Set(),
+  view: { x: 0, y: 0, z: 1 }, dirty: true, colors: {},
+  depth: 2, budget: 1500, sliceSeq: 0,
+};
+
+function readColors() {
+  const s = getComputedStyle(document.documentElement);
+  for (const k of ["ground", "line", "muted", "seam", "grid-minor", "grid-major", "node", "accent"]) {
+    state.colors[k] = s.getPropertyValue("--" + k).trim();
+  }
+  state.dirty = true;
+}
+matchMedia("(prefers-color-scheme: light)").addEventListener("change", readColors);
+
+function el(tag, attrs, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const c of children) if (c != null) e.append(c);
+  return e;
+}
+
+async function load() {
+  readColors();
+  let data;
+  try {
+    const r = await fetch("/api/graph");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    data = await r.json();
+  } catch (e) {
+    $("overlay").replaceChildren(el("p", { class: "error" },
+      "Could not load the graph (" + e.message + "). Is rustiphy view still running?"));
+    $("stats").textContent = "Not loaded";
+    return;
+  }
+  state.data = data;
+  state.nodes = data.nodes;
+  const n = data.nodes.length;
+  state.out = Array.from({ length: n }, () => []);
+  state.inc = Array.from({ length: n }, () => []);
+  for (const [s, t, k] of data.edges) {
+    state.out[s].push([t, k]);
+    state.inc[t].push([s, k]);
+  }
+  state.degree = state.out.map((o, i) => o.length + state.inc[i].length);
+  data.nodes.forEach((node, i) => {
+    state.byId.set(node.id, i);
+    node.lname = node.name.toLowerCase();
+    node.lid = node.id.toLowerCase();
+    node.lsig = (node.sig || "").toLowerCase();
+  });
+  data.communities.forEach((c, i) => state.commLabel.set(c.id, { alias: "c" + i, label: c.label || "", summary: c.summary, size: c.size }));
+
+  $("repo").textContent = data.repo;
+  const st = data.stats;
+  $("stats").textContent = `${st.files} files, ${st.nodes} nodes, ${st.edges} edges, ${st.communities} communities`;
+  for (const k of KINDS) $("kind").append(el("option", { value: k }, k));
+  for (const c of data.communities) {
+    const meta = state.commLabel.get(c.id);
+    $("community").append(el("option", { value: String(c.id) }, `${meta.alias}  ${meta.label}  (${c.size})`));
+  }
+  if (n > LARGE_GRAPH && data.communities.length) {
+    $("community").value = String(data.communities[0].id);
+    $("scope").value = "hide";
+    $("notice").textContent = `${n} nodes: showing the largest community. Pick another in the rail.`;
+  }
+  layout();
+  applyFilters();
+  $("overlay").style.display = n ? "none" : "grid";
+  if (!n) $("overlay").textContent = "This repository has no supported source files.";
+  resize();
+  fit();
+  const fromHash = decodeURIComponent(location.hash.replace(/^#node=/, ""));
+  if (state.byId.has(fromHash)) select(state.byId.get(fromHash), true);
+}
+
+// Islands: one per community, largest first, packed along a spiral. Inside an
+// island, nodes sit on a sunflower pattern with hubs at the centre. Positions
+// depend only on the data, so they never move when filters change.
+function layout() {
+  const n = state.nodes.length;
+  state.x = new Float32Array(n);
+  state.y = new Float32Array(n);
+  const groups = new Map();
+  state.nodes.forEach((node, i) => {
+    const c = node.comm ?? -1;
+    if (!groups.has(c)) groups.set(c, []);
+    groups.get(c).push(i);
+  });
+  const ordered = [...groups.entries()].sort((a, b) => b[1].length - a[1].length || a[0] - b[0]);
+  const placed = [];
+  for (const [comm, members] of ordered) {
+    members.sort((a, b) => state.degree[b] - state.degree[a] || (state.nodes[a].id < state.nodes[b].id ? -1 : 1));
+    const r = SPACING * Math.sqrt(members.length) + 10;
+    let cx = 0, cy = 0;
+    if (placed.length) {
+      const gap = 26;
+      for (let k = 1; ; k++) {
+        const a = k * 0.32;
+        const d = 6 * a;
+        cx = Math.cos(a) * d * 3;
+        cy = Math.sin(a) * d * 2;
+        if (placed.every((p) => Math.hypot(p.x - cx, p.y - cy) >= p.r + r + gap)) break;
+      }
+    }
+    placed.push({ comm, x: cx, y: cy, r, size: members.length });
+    members.forEach((idx, j) => {
+      const rad = SPACING * Math.sqrt(j + 0.5);
+      state.x[idx] = cx + rad * Math.cos(j * GOLDEN);
+      state.y[idx] = cy + rad * Math.sin(j * GOLDEN);
+    });
+  }
+  state.islands = placed;
+  // Spatial hash for hit testing.
+  state.cell = 24;
+  state.grid = new Map();
+  for (let i = 0; i < n; i++) {
+    const key = Math.floor(state.x[i] / state.cell) + "," + Math.floor(state.y[i] / state.cell);
+    if (!state.grid.has(key)) state.grid.set(key, []);
+    state.grid.get(key).push(i);
+  }
+}
+
+function passes(i) {
+  const node = state.nodes[i];
+  const kind = $("kind").value;
+  const comm = $("community").value;
+  return (!kind || node.kind === kind) && (!comm || String(node.comm) === comm);
+}
+
+function applyFilters() {
+  const n = state.nodes.length;
+  state.visible = new Uint8Array(n);
+  for (let i = 0; i < n; i++) state.visible[i] = passes(i) ? 1 : 0;
+  renderHubs();
+  renderResults();
+  state.dirty = true;
+}
+
+function renderHubs() {
+  const ranked = [];
+  for (let i = 0; i < state.nodes.length; i++) {
+    if (state.visible[i] && state.nodes[i].kind !== "file") ranked.push(i);
+  }
+  ranked.sort((a, b) => state.degree[b] - state.degree[a] || (state.nodes[a].id < state.nodes[b].id ? -1 : 1));
+  const rows = ranked.slice(0, 15).map((i) => row(i, String(state.degree[i]), () => select(i)));
+  $("hubs").replaceChildren(...rows);
+  if (!rows.length) $("hubs").append(el("li", {}, el("p", { class: "hint" }, "No symbol matches these filters.")));
+}
+
+function row(i, meta, onclick, sub) {
+  const node = state.nodes[i];
+  const b = el("button", { type: "button", onclick, title: node.id },
+    el("span", { class: "kind" }, node.kind),
+    el("span", { class: "name" }, node.name),
+    el("span", { class: "meta" }, meta),
+    el("span", { class: "sub" }, sub ?? `${node.path}:${node.start}`));
+  return el("li", {}, b);
+}
+
+// Same ranking as the MCP search tool: exact name, prefix, id, signature.
+function search(q) {
+  const needle = q.trim().toLowerCase();
+  if (!needle) return [];
+  const hits = [];
+  for (let i = 0; i < state.nodes.length; i++) {
+    if (!state.visible[i]) continue;
+    const node = state.nodes[i];
+    const rank = node.lname === needle ? 0 : node.lname.startsWith(needle) ? 1
+      : node.lid.includes(needle) ? 2 : node.lsig.includes(needle) ? 3 : -1;
+    if (rank >= 0) hits.push([rank, i]);
+  }
+  hits.sort((a, b) => a[0] - b[0] || state.degree[b[1]] - state.degree[a[1]]);
+  return hits.slice(0, 12).map((h) => h[1]);
+}
+
+let activeResult = -1;
+function renderResults() {
+  const q = $("q").value;
+  const hits = search(q);
+  activeResult = hits.length ? 0 : -1;
+  const list = $("results");
+  list.replaceChildren(...hits.map((i, k) => {
+    const li = row(i, String(state.degree[i]), () => { select(i); });
+    li.firstChild.setAttribute("role", "option");
+    li.firstChild.setAttribute("aria-selected", k === 0 ? "true" : "false");
+    return li;
+  }));
+  if (q.trim() && !hits.length) list.append(el("li", {}, el("p", { class: "hint" }, `Nothing matches "${q.trim()}" with these filters.`)));
+  $("q").setAttribute("aria-expanded", hits.length ? "true" : "false");
+  list.dataset.hits = hits.join(",");
+}
+
+function moveActive(delta) {
+  const items = [...$("results").querySelectorAll("button")];
+  if (!items.length) return;
+  activeResult = (activeResult + delta + items.length) % items.length;
+  items.forEach((b, k) => b.setAttribute("aria-selected", k === activeResult ? "true" : "false"));
+  items[activeResult].scrollIntoView({ block: "nearest" });
+}
+
+$("q").addEventListener("input", renderResults);
+$("q").addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown") { e.preventDefault(); moveActive(1); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); moveActive(-1); }
+  else if (e.key === "Enter") {
+    const hits = ($("results").dataset.hits || "").split(",").filter(Boolean).map(Number);
+    if (hits.length) select(hits[Math.max(0, activeResult)]);
+  } else if (e.key === "Escape") { $("q").value = ""; renderResults(); }
+});
+for (const id of ["kind", "community", "scope"]) $(id).addEventListener("change", () => { $("notice").textContent = ""; applyFilters(); });
+document.addEventListener("keydown", (e) => {
+  const typing = ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName);
+  if (e.key === "/" && !typing) { e.preventDefault(); $("q").focus(); $("q").select(); }
+  else if (e.key === "0" && !typing) fit();
+  else if (e.key === "Escape" && !typing) select(-1);
+});
+$("fit").addEventListener("click", fit);
+
+// ---------- Inspector ----------
+
+function select(i, keepHash, fromCanvas) {
+  state.selected = i;
+  state.slice = new Set();
+  state.lastSlice = null;
+  state.dirty = true;
+  if (i < 0) {
+    if (!keepHash) history.replaceState(null, "", location.pathname);
+    $("inspector").replaceChildren(...emptyInspector());
+    return;
+  }
+  const node = state.nodes[i];
+  if (!keepHash) history.replaceState(null, "", "#node=" + encodeURIComponent(node.id));
+  if (fromCanvas) centerOn(i); else frame(i);
+  renderInspector(i);
+  fetchSlice();
+}
+
+const emptyMarkup = [...$("inspector").childNodes].map((n) => n.cloneNode(true));
+function emptyInspector() { return emptyMarkup.map((n) => n.cloneNode(true)); }
+
+function links(i, list, wanted) {
+  return list.filter(([, k]) => wanted(k)).sort((a, b) => state.degree[b[0]] - state.degree[a[0]]);
+}
+
+function linkList(title, items) {
+  const shown = items.slice(0, 12);
+  const ul = el("ul", { class: "rows" }, ...shown.map(([j, k]) => row(j, k, () => select(j))));
+  const more = items.length > shown.length ? el("p", { class: "hint" }, `and ${items.length - shown.length} more`) : null;
+  const none = items.length ? null : el("p", { class: "hint" }, "None in this repository.");
+  return [el("h2", {}, `${title} (${items.length})`), ul, more, none].filter(Boolean);
+}
+
+function renderInspector(i) {
+  const node = state.nodes[i];
+  const comm = state.commLabel.get(node.comm);
+  const parent = state.inc[i].find(([, k]) => k === "contains");
+  const members = state.out[i].filter(([, k]) => k === "contains").length;
+  const rows = [
+    ["Kind", node.kind],
+    ["Id", node.id],
+    ["Location", `${node.path}:${node.start}-${node.end}`],
+    ["Community", comm ? `${comm.alias}  ${comm.label}${comm.summary ? "  |  " + comm.summary : ""}` : "-"],
+    ["Links", `${state.inc[i].length} in  |  ${state.out[i].length} out${members ? "  |  " + members + " members" : ""}`],
+  ];
+  if (parent) rows.push(["Parent", state.nodes[parent[0]].id]);
+  const table = el("table", { class: "titleblock" },
+    el("tbody", {}, ...rows.map(([k, v]) => el("tr", {}, el("th", { scope: "row" }, k), el("td", {}, v)))));
+
+  const summary = node.sum
+    ? el("p", { class: "summary" }, node.sum)
+    : el("p", { class: "summary none" }, "No summary yet. Run rustiphy enrich with a local LLM to add one.");
+  const callers = links(i, state.inc[i], (k) => k !== "contains");
+  const callees = links(i, state.out[i], (k) => k !== "contains");
+
+  const depth = el("select", { class: "field", id: "depth", "aria-label": "Slice depth" },
+    ...[1, 2, 3, 4].map((d) => { const o = el("option", { value: String(d) }, "depth " + d); if (d === state.depth) o.selected = true; return o; }));
+  const budget = el("input", { type: "range", id: "budget", min: "100", max: "4000", step: "50", value: String(state.budget), "aria-label": "Token budget" });
+  const readout = el("span", { class: "readout", id: "budget-readout" }, String(state.budget));
+  depth.addEventListener("change", () => { state.depth = Number(depth.value); measuring(); fetchSlice(); });
+  budget.addEventListener("input", () => {
+    state.budget = Number(budget.value);
+    readout.textContent = budget.value;
+    measuring();
+    fetchSliceSoon();
+  });
+
+  $("inspector").replaceChildren(
+    el("p", { class: "symbol-name" }, node.name),
+    table,
+    el("h2", {}, "Signature"),
+    el("pre", { class: "sig" }, node.sig || "(no signature)"),
+    el("h2", {}, "Summary"),
+    summary,
+    ...linkList("Callers", callers),
+    ...linkList("Callees", callees),
+    el("h2", {}, "Agent slice"),
+    el("div", { class: "slice-controls" }, depth, budget, readout),
+    el("div", { class: "dimension", id: "dimension" }, dimensionSvg()),
+    el("p", { class: "hint", id: "slice-status" }, "Measuring the slice"),
+    el("pre", { class: "dsl", id: "dsl", tabindex: "0", "aria-label": "Slice in rustiphy DSL" }),
+    el("div", { class: "actions" },
+      el("button", { class: "btn primary", type: "button", id: "copy-dsl", onclick: (e) => copy(e.target, $("dsl").textContent) }, "Copy slice"),
+      el("button", { class: "btn", type: "button", onclick: (e) => copy(e.target, command()) }, "Copy command")),
+  );
+}
+
+function command() {
+  const node = state.nodes[state.selected];
+  return `rustiphy query '${node.id}' --depth ${state.depth} --budget ${state.budget}`;
+}
+
+async function copy(button, text) {
+  const label = button.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = "Copied";
+  } catch {
+    button.textContent = "Copy failed";
+  }
+  setTimeout(() => { button.textContent = label; }, 1200);
+}
+
+// The budget as a drafting dimension line: extension lines, arrowheads at
+// both ends, the used share filled, the exact count above. Built once per
+// selection and updated in place, so the fill can travel instead of blinking.
+function dimensionSvg() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("role", "img");
+  const mk = (parent, tag, attrs, text) => {
+    const e = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    if (text != null) e.textContent = text;
+    parent.append(e);
+    return e;
+  };
+  const defs = mk(svg, "defs", {});
+  const marker = mk(defs, "marker", { id: "dim-arrow", viewBox: "0 0 8 6", refX: "8", refY: "3", markerWidth: "8", markerHeight: "6", orient: "auto-start-reverse", markerUnits: "userSpaceOnUse" });
+  mk(marker, "path", { class: "tip-mark", d: "M0 0 L8 3 L0 6 Z" });
+  mk(svg, "line", { class: "dim-ext", x1: "0.5", y1: "14", x2: "0.5", y2: "40" });
+  mk(svg, "line", { class: "dim-ext", x1: "100%", y1: "14", x2: "100%", y2: "40", transform: "translate(-0.5 0)" });
+  mk(svg, "rect", { class: "used", id: "dim-used", x: "1", y: "24", height: "6" });
+  mk(svg, "line", { class: "dim-line", x1: "1", y1: "27", x2: "100%", y2: "27", "marker-start": "url(#dim-arrow)", "marker-end": "url(#dim-arrow)", transform: "translate(-1 0)" });
+  mk(svg, "text", { id: "dim-top", x: "50%", y: "16", "text-anchor": "middle" });
+  mk(svg, "text", { id: "dim-under", class: "under", x: "50%", y: "45", "text-anchor": "middle" });
+  queueMicrotask(() => updateDimension(null));
+  return svg;
+}
+
+// Until the server answers, the count is unknown: never show a stale one as exact.
+function measuring() {
+  const top = document.getElementById("dim-top");
+  if (top) {
+    top.textContent = `- / ${state.budget} tokens`;
+    top.parentNode.setAttribute("aria-label", "Measuring");
+    document.getElementById("dim-under").textContent = "";
+  }
+  const status = document.getElementById("slice-status");
+  if (status) {
+    status.classList.remove("error");
+    status.textContent = "Measuring the slice";
+  }
+}
+
+function updateDimension(slice) {
+  const top = document.getElementById("dim-top");
+  if (!top) return;
+  const used = slice ? Math.min(1, slice.tokens / state.budget) : 0;
+  top.textContent = `${slice ? slice.tokens : "-"} / ${state.budget} tokens`;
+  document.getElementById("dim-used").style.width = `calc(${(used * 100).toFixed(2)}% - 2px)`;
+  document.getElementById("dim-under").textContent = slice ? `${slice.nodes.length} nodes in, ${slice.truncated} left out` : "";
+  top.parentNode.setAttribute("aria-label", slice ? `${slice.tokens} of ${state.budget} tokens used` : "Measuring");
+}
+
+let sliceTimer = 0;
+function fetchSliceSoon() {
+  clearTimeout(sliceTimer);
+  sliceTimer = setTimeout(fetchSlice, 120);
+}
+
+async function fetchSlice() {
+  if (state.selected < 0) return;
+  const seq = ++state.sliceSeq;
+  const node = state.nodes[state.selected];
+  const url = `/api/slice?seed=${encodeURIComponent(node.id)}&depth=${state.depth}&budget=${state.budget}`;
+  let slice;
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    slice = await r.json();
+  } catch (e) {
+    if (seq === state.sliceSeq && $("slice-status")) {
+      $("slice-status").textContent = `Could not compute the slice (${e.message}).`;
+      $("slice-status").classList.add("error");
+    }
+    return;
+  }
+  if (seq !== state.sliceSeq || !$("dsl")) return;
+  $("dsl").textContent = slice.dsl;
+  state.lastSlice = slice;
+  updateDimension(slice);
+  $("slice-status").classList.remove("error");
+  $("slice-status").textContent = `What get_context_slice returns for this symbol at depth ${state.depth}.`;
+  state.slice = new Set(slice.nodes.map((id) => state.byId.get(id)).filter((x) => x !== undefined));
+  state.dirty = true;
+}
+
+// ---------- Canvas ----------
+
+function resize() {
+  const r = canvas.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, Math.round(r.width * dpr));
+  canvas.height = Math.max(1, Math.round(r.height * dpr));
+  state.dirty = true;
+}
+new ResizeObserver(resize).observe($("stage"));
+
+function fit() {
+  if (!state.islands.length) return;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of state.islands) {
+    minX = Math.min(minX, p.x - p.r); maxX = Math.max(maxX, p.x + p.r);
+    minY = Math.min(minY, p.y - p.r - 16); maxY = Math.max(maxY, p.y + p.r);
+  }
+  const r = canvas.getBoundingClientRect();
+  const z = Math.min(r.width / (maxX - minX + 40), r.height / (maxY - minY + 40));
+  state.view = { z, x: r.width / 2 - ((minX + maxX) / 2) * z, y: r.height / 2 - ((minY + maxY) / 2) * z };
+  state.dirty = true;
+}
+
+function centerOn(i) {
+  const r = canvas.getBoundingClientRect();
+  const v = state.view;
+  const sx = state.x[i] * v.z + v.x, sy = state.y[i] * v.z + v.y;
+  if (sx < 40 || sy < 40 || sx > r.width - 40 || sy > r.height - 40) {
+    v.x = r.width / 2 - state.x[i] * v.z;
+    v.y = r.height / 2 - state.y[i] * v.z;
+  }
+  state.dirty = true;
+}
+
+// Zoom onto a symbol and its direct links, close enough to read their names.
+function frame(i) {
+  const near = [i, ...neighbours(i)];
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const j of near) {
+    minX = Math.min(minX, state.x[j]); maxX = Math.max(maxX, state.x[j]);
+    minY = Math.min(minY, state.y[j]); maxY = Math.max(maxY, state.y[j]);
+  }
+  const r = canvas.getBoundingClientRect();
+  const pad = 90;
+  const z = Math.min(4, (r.width - pad * 2) / Math.max(1, maxX - minX), (r.height - pad * 2) / Math.max(1, maxY - minY));
+  state.view.z = Math.max(z, 0.05);
+  state.view.x = r.width / 2 - ((minX + maxX) / 2) * state.view.z;
+  state.view.y = r.height / 2 - ((minY + maxY) / 2) * state.view.z;
+  state.dirty = true;
+}
+
+function neighbours(i) {
+  return [...state.out[i], ...state.inc[i]].filter(([, k]) => k !== "contains").map(([j]) => j);
+}
+
+function nodeRadius(i, z) {
+  const base = 1.3 + Math.min(3.2, Math.log2(state.degree[i] + 1) * 0.55);
+  return Math.max(1.1, Math.min(9, base * Math.sqrt(z)));
+}
+
+function draw() {
+  requestAnimationFrame(draw);
+  if (!state.dirty || !state.x) return;
+  state.dirty = false;
+  const c = state.colors;
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.width / dpr, h = canvas.height / dpr;
+  const v = state.view;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = c.ground;
+  ctx.fillRect(0, 0, w, h);
+
+  // Drawing-sheet grid: minor every 24 units, major every 120.
+  for (const [step, color] of [[24, c["grid-minor"]], [120, c["grid-major"]]]) {
+    const px = step * v.z;
+    if (px < 10) continue;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = ((v.x % px) + px) % px; x < w; x += px) { ctx.moveTo(Math.round(x) + 0.5, 0); ctx.lineTo(Math.round(x) + 0.5, h); }
+    for (let y = ((v.y % px) + px) % px; y < h; y += px) { ctx.moveTo(0, Math.round(y) + 0.5); ctx.lineTo(w, Math.round(y) + 0.5); }
+    ctx.stroke();
+  }
+
+  const hide = $("scope").value === "hide";
+  const toScreen = (i) => [state.x[i] * v.z + v.x, state.y[i] * v.z + v.y];
+
+  // Edges only around the selection: drawing all of them is noise at this scale.
+  if (state.selected >= 0) {
+    const s = state.selected;
+    const [sx, sy] = toScreen(s);
+    ctx.lineWidth = 1;
+    for (const [list, outgoing] of [[state.out[s], true], [state.inc[s], false]]) {
+      for (const [j, k] of list) {
+        const [jx, jy] = toScreen(j);
+        ctx.strokeStyle = k === "contains" ? c.seam : c.accent;
+        ctx.globalAlpha = k === "contains" ? 1 : 0.75;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(jx, jy);
+        ctx.stroke();
+        if (k !== "contains") arrow(outgoing ? sx : jx, outgoing ? sy : jy, outgoing ? jx : sx, outgoing ? jy : sy, c.accent);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Nodes: circles for functions, squares for types, rings for files.
+  const n = state.nodes.length;
+  for (let pass = 0; pass < 2; pass++) {
+    ctx.fillStyle = c.node;
+    ctx.strokeStyle = c.node;
+    ctx.globalAlpha = pass === 0 ? 0.14 : 0.85;
+    for (let i = 0; i < n; i++) {
+      const vis = state.visible[i] === 1;
+      if ((pass === 1) !== vis || (!vis && hide)) continue;
+      const [x, y] = toScreen(i);
+      if (x < -10 || y < -10 || x > w + 10 || y > h + 10) continue;
+      shape(i, x, y, nodeRadius(i, v.z));
+    }
+  }
+  ctx.globalAlpha = 1;
+
+  // The slice rides above everything in the reserved accent.
+  ctx.strokeStyle = c.accent;
+  ctx.lineWidth = 1.5;
+  for (const i of state.slice) {
+    const [x, y] = toScreen(i);
+    ctx.beginPath();
+    ctx.arc(x, y, nodeRadius(i, v.z) + 3, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Island labels, set like sheet titles on a cleared plate. Largest islands
+  // come first, so a label that would collide with one already set is dropped.
+  ctx.font = "600 11px " + getComputedStyle(document.body).fontFamily;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const taken = [];
+  for (const p of state.islands) {
+    const meta = state.commLabel.get(p.comm);
+    if (!meta || p.r * v.z < 22) continue;
+    const full = `${meta.alias}  ${meta.label}`.toUpperCase();
+    const text = full.length > 40 ? full.slice(0, 39) + "..." : full;
+    const tw = ctx.measureText(text).width + 10;
+    const x = p.x * v.z + v.x, y = (p.y - p.r) * v.z + v.y - 9;
+    const box = [x - tw / 2, y - 8, tw, 16];
+    // Only labels that fit whole: a clipped sheet title reads as noise.
+    if (box[0] < 0 || box[0] + tw > w || box[1] < 0 || box[1] + 16 > h) continue;
+    if (taken.some((b) => b[0] < box[0] + box[2] && box[0] < b[0] + b[2] && b[1] < box[1] + box[3] && box[1] < b[1] + b[3])) continue;
+    taken.push(box);
+    ctx.fillStyle = c.ground;
+    ctx.fillRect(...box);
+    ctx.fillStyle = c.muted;
+    ctx.fillText(text, x, y);
+  }
+
+  // Names once there is room to read them.
+  if (v.z > 4.5) {
+    ctx.font = "11px " + getComputedStyle(document.body).fontFamily;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = c.line;
+    let budget = 400;
+    for (let i = 0; i < n && budget > 0; i++) {
+      if (!state.visible[i]) continue;
+      const [x, y] = toScreen(i);
+      if (x < 0 || y < 0 || x > w || y > h) continue;
+      ctx.fillText(state.nodes[i].name, x + nodeRadius(i, v.z) + 4, y);
+      budget--;
+    }
+  }
+
+  for (const [i, color] of [[state.hover, c.line], [state.selected, c.accent]]) {
+    if (i < 0) continue;
+    const [x, y] = toScreen(i);
+    ctx.fillStyle = color;
+    ctx.strokeStyle = color;
+    shape(i, x, y, nodeRadius(i, v.z) + 1.5);
+  }
+
+  // The selection and its direct links are always named, at any zoom.
+  if (state.selected >= 0) {
+    ctx.font = "12px " + getComputedStyle(document.body).fontFamily;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = c.ground;
+    const named = [...new Set(neighbours(state.selected))].slice(0, 40);
+    for (const [i, color] of [...named.map((j) => [j, c.line]), [state.selected, c.accent]]) {
+      const [x, y] = toScreen(i);
+      if (x < 0 || y < 0 || x > w || y > h) continue;
+      const name = state.nodes[i].name;
+      const gap = nodeRadius(i, v.z) + 5;
+      const right = x + gap + ctx.measureText(name).width <= w - 4;
+      ctx.textAlign = right ? "left" : "right";
+      const tx = right ? x + gap : x - gap;
+      ctx.strokeText(name, tx, y);
+      ctx.fillStyle = color;
+      ctx.fillText(name, tx, y);
+    }
+  }
+}
+
+function shape(i, x, y, r) {
+  const kind = state.nodes[i].kind;
+  if (TYPE_KINDS.has(kind)) {
+    ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  } else if (kind === "file" || kind === "mod") {
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.stroke();
+  } else {
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function arrow(x1, y1, x2, y2, color) {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  const len = Math.hypot(x2 - x1, y2 - y1);
+  if (len < 14) return;
+  const tx = x2 - Math.cos(a) * 7, ty = y2 - Math.sin(a) * 7;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(tx, ty);
+  ctx.lineTo(tx - Math.cos(a - 0.4) * 7, ty - Math.sin(a - 0.4) * 7);
+  ctx.lineTo(tx - Math.cos(a + 0.4) * 7, ty - Math.sin(a + 0.4) * 7);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function pick(px, py) {
+  const v = state.view;
+  const wx = (px - v.x) / v.z, wy = (py - v.y) / v.z;
+  const cx = Math.floor(wx / state.cell), cy = Math.floor(wy / state.cell);
+  const hide = $("scope").value === "hide";
+  let best = -1, bestD = Infinity;
+  for (let gx = cx - 1; gx <= cx + 1; gx++) {
+    for (let gy = cy - 1; gy <= cy + 1; gy++) {
+      for (const i of state.grid.get(gx + "," + gy) || []) {
+        if (hide && !state.visible[i]) continue;
+        const d = Math.hypot(state.x[i] * v.z + v.x - px, state.y[i] * v.z + v.y - py);
+        if (d < bestD) { bestD = d; best = i; }
+      }
+    }
+  }
+  return bestD <= Math.max(8, best >= 0 ? nodeRadius(best, v.z) + 3 : 0) ? best : -1;
+}
+
+let drag = null;
+canvas.addEventListener("pointerdown", (e) => {
+  drag = { x: e.clientX, y: e.clientY, vx: state.view.x, vy: state.view.y, moved: false };
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  const r = canvas.getBoundingClientRect();
+  if (drag) {
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 4) { drag.moved = true; canvas.classList.add("dragging"); }
+    if (drag.moved) { state.view.x = drag.vx + dx; state.view.y = drag.vy + dy; state.dirty = true; }
+    return;
+  }
+  const i = pick(e.clientX - r.left, e.clientY - r.top);
+  if (i !== state.hover) {
+    state.hover = i;
+    state.dirty = true;
+    const tip = $("tip");
+    if (i >= 0) {
+      const node = state.nodes[i];
+      tip.textContent = `${node.kind}  ${node.name}  ${node.path}:${node.start}`;
+      tip.style.display = "block";
+    } else tip.style.display = "none";
+  }
+  if (i >= 0) {
+    $("tip").style.left = (e.clientX - r.left + 14) + "px";
+    $("tip").style.top = (e.clientY - r.top + 14) + "px";
+  }
+});
+canvas.addEventListener("pointerup", (e) => {
+  const r = canvas.getBoundingClientRect();
+  if (drag && !drag.moved) select(pick(e.clientX - r.left, e.clientY - r.top), false, true);
+  drag = null;
+  canvas.classList.remove("dragging");
+});
+canvas.addEventListener("pointerleave", () => { state.hover = -1; $("tip").style.display = "none"; state.dirty = true; });
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const r = canvas.getBoundingClientRect();
+  const px = e.clientX - r.left, py = e.clientY - r.top;
+  const v = state.view;
+  const z = Math.min(60, Math.max(0.02, v.z * Math.exp(-e.deltaY * 0.0015)));
+  v.x = px - ((px - v.x) / v.z) * z;
+  v.y = py - ((py - v.y) / v.z) * z;
+  v.z = z;
+  state.dirty = true;
+}, { passive: false });
+
+// On a phone the roster would push the drawing below the fold.
+if (matchMedia("(max-width: 720px)").matches) $("hubs-box").open = false;
+requestAnimationFrame(draw);
+load();
+</script>
+</body>
+</html>

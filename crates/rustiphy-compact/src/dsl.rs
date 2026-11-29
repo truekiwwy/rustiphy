@@ -151,7 +151,7 @@ pub(crate) fn edge_line(from: usize, to: usize, kind: EdgeKind) -> String {
 }
 
 /// Column separators inside free text would shift the columns.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('|', "\\|")
 }
 
@@ -228,11 +228,17 @@ pub fn render(
             header.truncated
         )
     };
-    // The count depends on its own digits: iterate to the fixed point (2 rounds in practice).
-    let mut tokens = count_tokens(&body);
+    self_counting(&body, meta)
+}
+
+/// Prepends `meta(tokens)` where `tokens` is the count of the whole result.
+/// The count depends on its own digits, so iterate to the fixed point
+/// (two rounds in practice).
+pub(crate) fn self_counting(body: &str, meta: impl Fn(usize) -> String) -> String {
+    let mut tokens = count_tokens(body);
     let mut out = String::new();
     for _ in 0..4 {
-        out = meta(tokens) + &body;
+        out = meta(tokens) + body;
         let actual = count_tokens(&out);
         if actual == tokens {
             break;

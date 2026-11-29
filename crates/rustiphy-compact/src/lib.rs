@@ -2,6 +2,7 @@
 
 pub mod dsl;
 pub mod error;
+pub mod map;
 pub mod skeleton;
 pub mod slicer;
 pub mod tokens;

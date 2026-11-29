@@ -19,7 +19,11 @@ rayon.workspace = true
 rustiphy-compact.workspace = true
 rustiphy-core.workspace = true
 rustiphy-llm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+rmcp.workspace = true
+tiny_http.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -22,7 +22,8 @@ rustiphy-cli  -> rustiphy-compact -> rustiphy-core
   `slice_subgraph(&CodeGraph, &SliceQuery) -> SliceResult`, `skeletonize_file`.
 - `rustiphy-llm` (done, step 4): `LlmClient` (OpenAI-compatible, reqwest + rustls, semaphore),
   `enrich(&CodeGraph, root, &GraphStore, &LlmConfig) -> EnrichStats`, `cached_summaries` (no network).
-- `rustiphy-cli`: `build [--semantic]`, `enrich`, `watch`, `query`, `skeleton`, `bench` done.
+- `rustiphy-cli` (done): `build [--semantic]`, `enrich`, `watch`, `query`, `skeleton`, `bench`,
+  `mcp` (resident rmcp stdio server with a live watcher), `view` (embedded viewer).
 - `rustiphy-llm`: OpenAI-compatible client (Ollama default), semaphore, redb summary cache keyed by blake3.
 - `rustiphy-cli`: clap commands, watch, MCP stdio server (rmcp), viewer HTTP server.
 
@@ -70,8 +71,18 @@ Errors: `thiserror` in libraries, `anyhow` in the CLI only.
    A one-shot `rustiphy query` costs about 150 ms of tiktoken setup and 200 ms of index load and
    reconciliation per process; the slice itself takes milliseconds. Step 5's MCP server keeps
    both warm.
-5. CLI: `build`, `watch`, `query`, `skeleton`, `bench`, `mcp` (get_architecture_map,
-   get_context_slice, get_file_skeleton, find_callers, search_symbols), `view` on 127.0.0.1.
+5. MCP and viewer (done).
+   - `rustiphy mcp`: graph, store and tokenizer stay resident behind `Arc<RwLock<_>>`; a
+     notify watcher (150 ms) applies edits in the background; stdout carries JSON-RPC only.
+     Tools: get_architecture_map, get_context_slice, get_file_skeleton (paths confined to the
+     repository), find_callers, search_symbols.
+   - `rustiphy view`: tiny_http on 127.0.0.1 only, Host header checked against DNS rebinding,
+     `assets/viewer.html` embedded with `include_str!`. Deterministic community islands, so
+     filtering never moves a node; the slice preview is the same slicer and token count the
+     MCP tools return.
+   - Semantic cache keys include the model name; `enrich` reconciles the graph with the disk
+     before building prompts. `reconcile` and `sync_path` live in core and are shared by
+     `watch`, `mcp`, `build`, `enrich` and the read commands.
 
 ## Verification gate (every step)
 
