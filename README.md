@@ -118,13 +118,8 @@ Override with flags or environment variables:
 
 ## License
 
-MIT
-'@ | Set-Content -Encoding utf8 README.md
-
-git add README.md
-git commit -m "docs: add benchmark metrics and installation options to README"
-git push
 
 ```
-
+MIT
+'@ | Set-Content -Encoding utf8 README.md
 ```
