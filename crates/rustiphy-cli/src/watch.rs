@@ -8,14 +8,14 @@ use anyhow::{Context, Result};
 use notify_debouncer_mini::new_debouncer;
 use notify_debouncer_mini::notify::RecursiveMode;
 use rustiphy_core::scan::{self, is_excluded, relative, source_files};
+
+use crate::index::{reconcile, repo_root};
 use rustiphy_core::{CodeGraph, GraphStore, Lang};
 
 const DEBOUNCE: Duration = Duration::from_millis(100);
 
 pub async fn run(path: &Path) -> Result<()> {
-    let root =
-        std::path::absolute(path).with_context(|| format!("cannot resolve {}", path.display()))?;
-    anyhow::ensure!(root.is_dir(), "{} is not a directory", root.display());
+    let root = repo_root(path)?;
     // redb locks the file: this is the only handle for the whole session.
     let store = GraphStore::open_or_create(&GraphStore::default_path(&root))
         .context("cannot open the index (is another rustiphy process using it?)")?;
@@ -88,30 +88,6 @@ pub async fn run(path: &Path) -> Result<()> {
     store.flush().context("cannot flush the index")?;
     println!("[watch] index saved, stopped");
     Ok(())
-}
-
-/// Re-checks every file against its stored hash after a restart.
-fn reconcile(graph: &mut CodeGraph, store: &GraphStore, root: &Path) -> Result<usize> {
-    let (files, _) = source_files(root)?;
-    let on_disk: BTreeSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
-    let gone: Vec<String> = graph
-        .files()
-        .filter(|p| !on_disk.contains(p))
-        .map(str::to_owned)
-        .collect();
-    let mut changed = 0;
-    for rel in on_disk
-        .iter()
-        .copied()
-        .chain(gone.iter().map(String::as_str))
-    {
-        let st = graph.update_file(root, rel)?;
-        if !st.is_unchanged() {
-            store.apply(graph, &st)?;
-            changed += 1;
-        }
-    }
-    Ok(changed)
 }
 
 /// Applies one changed path, which may be a file or a whole directory.

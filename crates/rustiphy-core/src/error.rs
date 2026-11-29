@@ -17,7 +17,9 @@ pub enum CoreError {
     #[error("index store: {0}")]
     Store(Box<redb::Error>),
     #[error("index record encoding: {0}")]
-    Codec(#[from] serde_json::Error),
+    Encode(Box<bincode::error::EncodeError>),
+    #[error("index record decoding: {0}")]
+    Decode(Box<bincode::error::DecodeError>),
 }
 
 macro_rules! store_error {

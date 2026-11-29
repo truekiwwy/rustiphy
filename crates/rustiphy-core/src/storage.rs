@@ -1,28 +1,29 @@
-//! Persistent index in redb: one file holding files, nodes, edges and the
-//! semantic summary cache. redb locks the file, so open it once per process.
+//! Persistent index in redb: one file holding files, nodes and the semantic
+//! summary cache. Edges are not stored: loading re-resolves each file's refs,
+//! which takes milliseconds and halves the file. redb locks the file, so open
+//! it once per process.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use petgraph::visit::{EdgeRef, IntoEdgeReferences};
 use redb::{Database, Durability, ReadableTable, TableDefinition};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::extract::{FileFacts, RawRef};
-use crate::graph::{CodeGraph, EdgeId, UpdateStats};
+use crate::graph::{CodeGraph, UpdateStats};
 use crate::lang::Lang;
-use crate::model::{EdgeKind, Node};
+use crate::model::{Node, NodeKind};
 
 /// Bump when a record layout changes; older indexes are then rebuilt.
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 
 const META: TableDefinition<&str, &str> = TableDefinition::new("meta");
 const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("files");
 const NODES: TableDefinition<&str, &[u8]> = TableDefinition::new("nodes");
-const EDGES: TableDefinition<&str, &[u8]> = TableDefinition::new("edges");
 /// blake3 of a symbol or community -> one-sentence summary. A summary stays
 /// valid as long as the content hash it is keyed by does.
 pub const SEMANTIC_CACHE: TableDefinition<&[u8; 32], &str> = TableDefinition::new("semantic_cache");
@@ -34,23 +35,21 @@ struct FileRecord {
     /// File node first, then symbols in extraction order.
     symbol_ids: Vec<String>,
     contains: Vec<(usize, usize)>,
+    /// Re-resolved on load: cheaper to store than the edges they produce.
     unresolved_refs: Vec<RawRef>,
-    /// Edges resolved from this file; restoring them skips resolution on load.
-    edges: Vec<EdgeId>,
 }
 
+/// A node without the fields its key (`id`) and file record (`path`) already hold.
 #[derive(Debug, Serialize, Deserialize)]
 struct NodeData {
-    #[serde(flatten)]
-    node: Node,
+    kind: NodeKind,
+    name: String,
+    qualified_name: String,
+    start_line: u32,
+    end_line: u32,
+    signature: String,
+    hash: [u8; 32],
     community_id: u32,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct EdgeData {
-    source: String,
-    kind: EdgeKind,
-    target: String,
 }
 
 pub struct GraphStore {
@@ -75,7 +74,6 @@ impl GraphStore {
         txn.open_table(META)?;
         txn.open_table(FILES)?;
         txn.open_table(NODES)?;
-        txn.open_table(EDGES)?;
         txn.open_table(SEMANTIC_CACHE)?;
         txn.commit()?;
         Ok(Self { db })
@@ -84,7 +82,7 @@ impl GraphStore {
     /// Replaces the whole index in one durable transaction.
     pub fn save_full_graph(&self, g: &CodeGraph, root: &Path) -> Result<(), CoreError> {
         let txn = self.db.begin_write()?;
-        for table in [FILES, NODES, EDGES] {
+        for table in [FILES, NODES] {
             txn.delete_table(table)?;
         }
         {
@@ -100,17 +98,12 @@ impl GraphStore {
             let mut files = txn.open_table(FILES)?;
             for path in g.files() {
                 if let Some(rec) = file_record(g, path) {
-                    files.insert(path, serde_json::to_vec(&rec)?.as_slice())?;
+                    files.insert(path, encode(&rec)?.as_slice())?;
                 }
             }
             let mut nodes = txn.open_table(NODES)?;
-            for ix in g.graph().node_indices() {
+            for ix in g.nodes_by_id() {
                 nodes.insert(g.graph()[ix].id.as_str(), node_data(g, ix)?.as_slice())?;
-            }
-            let mut edges = txn.open_table(EDGES)?;
-            for e in g.graph().edge_references() {
-                let id = g.edge_id((e.source(), e.target(), *e.weight()));
-                edges.insert(edge_key(&id).as_str(), edge_data(id)?.as_slice())?;
             }
         }
         txn.commit()?;
@@ -130,7 +123,7 @@ impl GraphStore {
             for path in &st.delta.files {
                 match file_record(g, path) {
                     Some(rec) => {
-                        files.insert(path.as_str(), serde_json::to_vec(&rec)?.as_slice())?;
+                        files.insert(path.as_str(), encode(&rec)?.as_slice())?;
                     }
                     None => {
                         files.remove(path.as_str())?;
@@ -146,13 +139,6 @@ impl GraphStore {
                     nodes.insert(id.as_str(), node_data(g, ix)?.as_slice())?;
                 }
             }
-            let mut edges = txn.open_table(EDGES)?;
-            for id in &st.delta.removed_edges {
-                edges.remove(edge_key(id).as_str())?;
-            }
-            for id in &st.delta.added_edges {
-                edges.insert(edge_key(id).as_str(), edge_data(id.clone())?.as_slice())?;
-            }
         }
         txn.commit()?;
         Ok(())
@@ -166,8 +152,8 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Rebuilds the in-memory graph without parsing. `None` when no complete
-    /// index of the current schema exists.
+    /// Rebuilds the in-memory graph without parsing (refs are re-resolved).
+    /// `None` when no complete index of the current schema exists.
     pub fn load_graph(&self) -> Result<Option<CodeGraph>, CoreError> {
         let txn = self.db.begin_read()?;
         let meta = txn.open_table(META)?;
@@ -183,26 +169,33 @@ impl GraphStore {
         let mut communities = HashMap::new();
         for entry in files.iter()? {
             let (path, value) = entry?;
-            let rec: FileRecord = serde_json::from_slice(value.value())?;
+            let rec: FileRecord = decode(value.value())?;
             let mut file_nodes = Vec::with_capacity(rec.symbol_ids.len());
             for id in &rec.symbol_ids {
                 let Some(raw) = nodes.get(id.as_str())? else {
                     return Ok(None);
                 };
-                let data: NodeData = serde_json::from_slice(raw.value())?;
-                communities.insert(id.clone(), data.community_id);
-                file_nodes.push(data.node);
-            }
-            parts.push((
-                FileFacts {
+                let d: NodeData = decode(raw.value())?;
+                communities.insert(id.clone(), d.community_id);
+                file_nodes.push(Node {
+                    id: id.clone(),
+                    kind: d.kind,
+                    name: d.name,
+                    qualified_name: d.qualified_name,
                     path: path.value().to_owned(),
-                    lang: rec.lang,
-                    nodes: file_nodes,
-                    contains: rec.contains,
-                    refs: rec.unresolved_refs,
-                },
-                rec.edges,
-            ));
+                    start_line: d.start_line,
+                    end_line: d.end_line,
+                    signature: d.signature,
+                    hash: blake3::Hash::from_bytes(d.hash).to_hex().to_string(),
+                });
+            }
+            parts.push(FileFacts {
+                path: path.value().to_owned(),
+                lang: rec.lang,
+                nodes: file_nodes,
+                contains: rec.contains,
+                refs: rec.unresolved_refs,
+            });
         }
         Ok(Some(CodeGraph::restore(parts, &communities)))
     }
@@ -210,12 +203,9 @@ impl GraphStore {
 
 fn file_record(g: &CodeGraph, path: &str) -> Option<FileRecord> {
     let state = g.files.get(path)?;
-    let file_node = &g.graph()[state.nodes[0]];
     Some(FileRecord {
         lang: state.lang,
-        file_hash: blake3::Hash::from_hex(&file_node.hash)
-            .map(|h| *h.as_bytes())
-            .unwrap_or_default(),
+        file_hash: hash_bytes(&g.graph()[state.nodes[0]].hash),
         symbol_ids: state
             .nodes
             .iter()
@@ -223,26 +213,90 @@ fn file_record(g: &CodeGraph, path: &str) -> Option<FileRecord> {
             .collect(),
         contains: state.contains.clone(),
         unresolved_refs: state.refs.clone(),
-        edges: state.produced.iter().map(|&e| g.edge_id(e)).collect(),
     })
 }
 
 fn node_data(g: &CodeGraph, ix: petgraph::stable_graph::NodeIndex) -> Result<Vec<u8>, CoreError> {
-    let data = NodeData {
-        node: g.graph()[ix].clone(),
+    let n = &g.graph()[ix];
+    encode(&NodeData {
+        kind: n.kind,
+        name: n.name.clone(),
+        qualified_name: n.qualified_name.clone(),
+        start_line: n.start_line,
+        end_line: n.end_line,
+        signature: n.signature.clone(),
+        hash: hash_bytes(&n.hash),
         community_id: g.communities().get(&ix).copied().unwrap_or_default(),
-    };
-    Ok(serde_json::to_vec(&data)?)
+    })
 }
 
-fn edge_key((source, kind, target): &EdgeId) -> String {
-    format!("{source}|{}|{target}", kind.as_str())
+fn hash_bytes(hex: &str) -> [u8; 32] {
+    blake3::Hash::from_hex(hex)
+        .map(|h| *h.as_bytes())
+        .unwrap_or_default()
 }
 
-fn edge_data((source, kind, target): EdgeId) -> Result<Vec<u8>, CoreError> {
-    Ok(serde_json::to_vec(&EdgeData {
-        source,
-        kind,
-        target,
-    })?)
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, CoreError> {
+    bincode::serde::encode_to_vec(value, bincode::config::standard())
+        .map_err(|e| CoreError::Encode(Box::new(e)))
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, CoreError> {
+    bincode::serde::decode_from_slice(bytes, bincode::config::standard())
+        .map(|(value, _)| value)
+        .map_err(|e| CoreError::Decode(Box::new(e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use petgraph::visit::{EdgeRef, IntoEdgeReferences};
+
+    use crate::graph::EdgeId;
+
+    use super::*;
+
+    fn dump(g: &CodeGraph) -> (Vec<Node>, Vec<EdgeId>, Vec<(String, u32)>) {
+        let mut nodes: Vec<Node> = g.graph().node_weights().cloned().collect();
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut edges: Vec<EdgeId> = g
+            .graph()
+            .edge_references()
+            .map(|e| g.edge_id((e.source(), e.target(), *e.weight())))
+            .collect();
+        edges.sort();
+        let mut comms: Vec<(String, u32)> = g
+            .communities()
+            .iter()
+            .map(|(ix, c)| (g.graph()[*ix].id.clone(), *c))
+            .collect();
+        comms.sort();
+        (nodes, edges, comms)
+    }
+
+    #[test]
+    fn test_bincode_redb_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = [
+            crate::extract::extract("a.rs", Lang::Rust, "pub fn a() { b(); }\npub fn b() {}"),
+            crate::extract::extract(
+                "c.py",
+                Lang::Python,
+                "class C:\n    def m(self):\n        pass\n",
+            ),
+        ]
+        .map(Option::unwrap);
+        let g = CodeGraph::build(&facts);
+        let store = GraphStore::open_or_create(&dir.path().join("index.redb")).unwrap();
+        store.save_full_graph(&g, dir.path()).unwrap();
+        let loaded = store.load_graph().unwrap().expect("current schema loads");
+        assert_eq!(dump(&loaded), dump(&g));
+
+        let txn = store.db.begin_write().unwrap();
+        txn.open_table(META)
+            .unwrap()
+            .insert("schema_version", "1")
+            .unwrap();
+        txn.commit().unwrap();
+        assert!(store.load_graph().unwrap().is_none());
+    }
 }

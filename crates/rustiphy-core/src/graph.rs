@@ -87,17 +87,32 @@ pub struct Delta {
     /// Node ids to upsert.
     pub nodes: BTreeSet<String>,
     pub removed_nodes: BTreeSet<String>,
-    pub added_edges: BTreeSet<EdgeId>,
-    pub removed_edges: BTreeSet<EdgeId>,
 }
 
 impl CodeGraph {
     /// Builds the graph from extracted files. The result depends only on the
     /// set of files, not on their order or on update history.
     pub fn build(files: &[FileFacts]) -> Self {
+        let mut g = Self::assemble(files.iter().cloned());
+        g.communities = community::detect(&g);
+        g
+    }
+
+    /// Rebuilds a graph from persisted facts, keeping stored communities.
+    pub(crate) fn restore(files: Vec<FileFacts>, communities: &HashMap<String, u32>) -> Self {
+        let mut g = Self::assemble(files);
+        g.communities = g
+            .graph
+            .node_indices()
+            .filter_map(|i| Some((i, *communities.get(&g.graph[i].id)?)))
+            .collect();
+        g
+    }
+
+    fn assemble(files: impl IntoIterator<Item = FileFacts>) -> Self {
         let mut g = Self::default();
         for f in files {
-            g.register(f.clone());
+            g.register(f);
         }
         let paths: Vec<String> = g.files.keys().cloned().collect();
         for p in paths {
@@ -107,36 +122,6 @@ impl CodeGraph {
             }
             g.state_mut(&p).produced = set;
         }
-        g.communities = community::detect(&g);
-        g
-    }
-
-    /// Rebuilds a graph from persisted parts without resolving anything.
-    pub(crate) fn restore(
-        files: Vec<(FileFacts, Vec<EdgeId>)>,
-        communities: &HashMap<String, u32>,
-    ) -> Self {
-        let mut g = Self::default();
-        let mut pending = Vec::with_capacity(files.len());
-        for (f, edges) in files {
-            pending.push((f.path.clone(), edges));
-            g.register(f);
-        }
-        for (path, edges) in pending {
-            let set: BTreeSet<EdgeKey> = edges
-                .iter()
-                .filter_map(|(a, k, b)| Some((g.index_of(a)?, g.index_of(b)?, *k)))
-                .collect();
-            for &e in &set {
-                g.inc(e);
-            }
-            g.state_mut(&path).produced = set;
-        }
-        g.communities = g
-            .graph
-            .node_indices()
-            .filter_map(|i| Some((i, *communities.get(&g.graph[i].id)?)))
-            .collect();
         g
     }
 
@@ -315,10 +300,8 @@ impl CodeGraph {
     }
 
     fn dec_recorded(&mut self, e: EdgeKey, st: &mut UpdateStats) {
-        let id = self.edge_id(e);
         if self.dec(e) {
             st.edges_removed += 1;
-            st.delta.removed_edges.insert(id);
         }
     }
 
@@ -473,7 +456,6 @@ impl CodeGraph {
             for e in added {
                 if self.inc(e) {
                     st.edges_added += 1;
-                    st.delta.added_edges.insert(self.edge_id(e));
                 }
             }
         }

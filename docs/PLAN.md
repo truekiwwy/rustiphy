@@ -17,8 +17,10 @@ rustiphy-cli  -> rustiphy-compact -> rustiphy-core
   - `CodeGraph::build(&[FileFacts])`, `update_file(root, rel)`, `remove_file(rel)` -> `UpdateStats { counts, delta }`.
   - `CodeGraph::communities()`: deterministic Louvain, recomputed only when topology changes.
   - `GraphStore`: redb at `<root>/.rustiphy/index.redb`; `save_full_graph`, `load_graph`, `apply(delta)`, `flush`.
-- `rustiphy-cli` (watch done): `rustiphy watch [path]`.
-- `rustiphy-compact`: DSL serializer, token-budgeted BFS slice, AST skeletonizer, tiktoken counter.
+    Tables: META, FILES (hash, ids, contains, refs), NODES, SEMANTIC_CACHE; bincode values.
+- `rustiphy-compact` (done, step 3): `count_tokens` (o200k), `dsl::render` / `render_json`,
+  `slice_subgraph(&CodeGraph, &SliceQuery) -> SliceResult`, `skeletonize_file`.
+- `rustiphy-cli`: `watch`, `query`, `skeleton`, `bench` done.
 - `rustiphy-llm`: OpenAI-compatible client (Ollama default), semaphore, redb summary cache keyed by blake3.
 - `rustiphy-cli`: clap commands, watch, MCP stdio server (rmcp), viewer HTTP server.
 
@@ -36,6 +38,12 @@ Errors: `thiserror` in libraries, `anyhow` in the CLI only.
   refs. A name index `name -> referring files` gives exactly the files to re-resolve; edges are
   reference-counted per producing file. Tests compare every incremental step with a cold build.
 - Louvain walks nodes in id order, so communities do not depend on update history.
+- No EDGES table: it was write-only (loading re-resolves refs in milliseconds) and doubled the
+  file, since redb grows by doubling: weight-surgeon index 34 MB (JSON) -> 17.4 MB (bincode,
+  slim records) -> 9.0 MB (no edge table).
+- Slices: candidates ordered by (distance, edge rank calls/types < imports < contains, degree desc,
+  id); each node's lines are costed exactly and the final text is re-counted, so the budget holds.
+- Skeletons keep focused function bodies byte-for-byte (blank-line collapsing skips them).
 - redb deltas commit with `Durability::Eventual` (no fsync): startup re-hashes every file, so a
   lost commit is repaired. `flush` on Ctrl+C makes everything durable.
 - Names with 32+ candidates get a lazily built segment index; without it resolution was
@@ -50,11 +58,9 @@ Errors: `thiserror` in libraries, `anyhow` in the CLI only.
    2.6 ms when edges change (Louvain included). Cost grows with the edited file's size:
    a 59 KB file takes about 10 ms, mostly tree-sitter parsing.
    - Next: keep recent trees and reparse with `InputEdit` for large files.
-3. rustiphy-compact
-   - DSL: `# NODES (id|kind|loc|sig)` / `# EDGES` with short numeric ids per output.
-   - Slice: BFS from seeds, depth and token budget (tiktoken cl100k), truncated count reported.
-   - Skeleton: keep imports, types, signatures, docstrings; replace non-focused bodies with `{ /* ... */ }`.
-   - Bench: raw file tokens vs Graphify-style JSON vs DSL.
+3. rustiphy-compact (done). `rustiphy bench` on weight-surgeon (372 files, o200k tokens):
+   full graph JSON -> DSL -62.4%, skeleton of the 10 largest files -79.5%,
+   `query` depth 2 budget 1500 on 10 hubs -98.5% versus reading the files it touches.
 4. rustiphy-llm: one-sentence summaries per node or community, only for hashes missing in redb;
    every command works with no LLM reachable.
 5. CLI: `build`, `watch`, `query`, `skeleton`, `bench`, `mcp` (get_architecture_map,
