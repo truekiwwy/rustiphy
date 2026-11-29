@@ -32,14 +32,14 @@ cargo install rustiphy
 ### From GitHub (latest `main`)
 
 ```sh
-cargo install --git [https://github.com/truekiwwy/rustiphy](https://github.com/truekiwwy/rustiphy)
+cargo install --git [https://github.com/truekiwwy/rustiphy]
 
 ```
 
 ### From local source
 
 ```sh
-git clone [https://github.com/truekiwwy/rustiphy.git](https://github.com/truekiwwy/rustiphy.git)
+git clone [https://github.com/truekiwwy/rustiphy.git]
 cd rustiphy
 cargo install --path crates/rustiphy-cli
 
