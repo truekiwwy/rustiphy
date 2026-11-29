@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+rustiphy-core = { path = "crates/rustiphy-core" }
+
+blake3 = "1.8.8"
+ignore = "0.4.35"
+petgraph = "0.8.3"
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
+tree-sitter = "0.27.2"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+# MSVC prints localized import-library notes for grammar crates that export C symbols.
+linker_messages = "allow"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
