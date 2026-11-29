@@ -1,4 +1,4 @@
-[workspace]
+﻿[workspace]
 resolver = "2"
 members = ["crates/*"]
 
@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/truekiwwy/rustify"
+repository = "https://github.com/truekiwwy/rustiphy"
 readme = "README.md"
 rust-version = "1.85"
 

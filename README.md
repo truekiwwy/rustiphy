@@ -1,4 +1,4 @@
-# rustiphy
+﻿# rustiphy
 
 Token-efficient code graph for AI agents. rustiphy indexes a repository with tree-sitter,
 keeps the graph current as files change, and serves it over MCP so an agent can read the
