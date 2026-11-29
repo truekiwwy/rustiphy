@@ -20,7 +20,9 @@ rustiphy-cli  -> rustiphy-compact -> rustiphy-core
     Tables: META, FILES (hash, ids, contains, refs), NODES, SEMANTIC_CACHE; bincode values.
 - `rustiphy-compact` (done, step 3): `count_tokens` (o200k), `dsl::render` / `render_json`,
   `slice_subgraph(&CodeGraph, &SliceQuery) -> SliceResult`, `skeletonize_file`.
-- `rustiphy-cli`: `watch`, `query`, `skeleton`, `bench` done.
+- `rustiphy-llm` (done, step 4): `LlmClient` (OpenAI-compatible, reqwest + rustls, semaphore),
+  `enrich(&CodeGraph, root, &GraphStore, &LlmConfig) -> EnrichStats`, `cached_summaries` (no network).
+- `rustiphy-cli`: `build [--semantic]`, `enrich`, `watch`, `query`, `skeleton`, `bench` done.
 - `rustiphy-llm`: OpenAI-compatible client (Ollama default), semaphore, redb summary cache keyed by blake3.
 - `rustiphy-cli`: clap commands, watch, MCP stdio server (rmcp), viewer HTTP server.
 
@@ -61,8 +63,13 @@ Errors: `thiserror` in libraries, `anyhow` in the CLI only.
 3. rustiphy-compact (done). `rustiphy bench` on weight-surgeon (372 files, o200k tokens):
    full graph JSON -> DSL -62.4%, skeleton of the 10 largest files -79.5%,
    `query` depth 2 budget 1500 on 10 hubs -98.5% versus reading the files it touches.
-4. rustiphy-llm: one-sentence summaries per node or community, only for hashes missing in redb;
-   every command works with no LLM reachable.
+4. rustiphy-llm (done). Node summaries are keyed by the node's blake3 content hash, community
+   labels by blake3 of their sorted member ids and hashes; only missing keys reach the model.
+   Trivial nodes (files, modules, definitions under 3 lines) are skipped. Offline servers are
+   detected by `GET /models` within 1 s and leave the structural index untouched.
+   A one-shot `rustiphy query` costs about 150 ms of tiktoken setup and 200 ms of index load and
+   reconciliation per process; the slice itself takes milliseconds. Step 5's MCP server keeps
+   both warm.
 5. CLI: `build`, `watch`, `query`, `skeleton`, `bench`, `mcp` (get_architecture_map,
    get_context_slice, get_file_skeleton, find_callers, search_symbols), `view` on 127.0.0.1.
 

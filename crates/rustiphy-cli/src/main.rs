@@ -1,11 +1,13 @@
 mod bench;
 mod index;
+mod semantic;
 mod watch;
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use rustiphy_compact::dsl::Summaries;
 use rustiphy_compact::{SliceQuery, TraversalDirection, skeletonize_file, slice_subgraph};
 use rustiphy_core::Lang;
 use rustiphy_core::scan::read_source;
@@ -23,6 +25,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create or refresh the index in `.rustiphy/index.redb`.
+    Build {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Also summarize new or changed symbols with a local LLM.
+        #[arg(long)]
+        semantic: bool,
+        #[command(flatten)]
+        llm: semantic::LlmArgs,
+    },
+    /// Summarize symbols of an existing index with a local LLM.
+    Enrich {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[command(flatten)]
+        llm: semantic::LlmArgs,
+    },
     /// Keep the index of a repository up to date as files change.
     Watch {
         /// Repository root.
@@ -78,6 +97,12 @@ impl From<Direction> for TraversalDirection {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Build {
+            path,
+            semantic,
+            llm,
+        } => semantic::build(&path, semantic, &llm).await,
+        Command::Enrich { path, llm } => semantic::enrich_index(&path, &llm).await,
         Command::Watch { path } => watch::run(&path).await,
         Command::Query {
             symbols,
@@ -99,7 +124,12 @@ fn query(
     direction: TraversalDirection,
 ) -> Result<()> {
     let root = index::repo_root(path)?;
-    let g = index::load(&root)?;
+    let (g, store) = index::load(&root)?;
+    // Cache reads only: a query never waits on the network.
+    let summaries = match &store {
+        Some(store) => rustiphy_llm::cached_summaries(&g, store)?,
+        None => Summaries::default(),
+    };
     let r = slice_subgraph(
         &g,
         &SliceQuery {
@@ -108,7 +138,7 @@ fn query(
             token_budget,
             direction,
             repo: index::repo_name(&root),
-            ..SliceQuery::default()
+            summaries,
         },
     );
     for s in &r.unresolved {

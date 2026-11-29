@@ -11,6 +11,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 rustiphy-compact = { path = "crates/rustiphy-compact" }
 rustiphy-core = { path = "crates/rustiphy-core" }
+rustiphy-llm = { path = "crates/rustiphy-llm" }
 
 anyhow = "1.0.105"
 bincode = { version = "2.0.1", default-features = false, features = ["std", "serde"] }
@@ -21,6 +22,7 @@ notify-debouncer-mini = "0.7.0"
 petgraph = "0.8.3"
 rayon = "1.12.0"
 redb = "2.6.4"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3"

@@ -1,0 +1,251 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use rustiphy_compact::dsl::Summaries;
+use rustiphy_compact::{SliceQuery, count_tokens, slice_subgraph};
+use rustiphy_core::{CodeGraph, GraphStore, scan};
+use rustiphy_llm::enricher::COMMUNITY_PROMPT;
+use rustiphy_llm::{LlmConfig, cached_summaries, enrich};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+const ANSWER: &str = "Adds an offset then forwards to the next stage.";
+
+/// Minimal OpenAI-compatible server: `GET /v1/models` and `POST /v1/chat/completions`.
+struct Mock {
+    addr: SocketAddr,
+    delay: Duration,
+    node_calls: AtomicUsize,
+    community_calls: AtomicUsize,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+}
+
+impl Mock {
+    async fn start(delay: Duration) -> Arc<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock = Arc::new(Self {
+            addr: listener.local_addr().unwrap(),
+            delay,
+            node_calls: AtomicUsize::new(0),
+            community_calls: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+        });
+        let served = mock.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(served.clone().handle(sock));
+            }
+        });
+        mock
+    }
+
+    fn config(&self, concurrency: usize) -> LlmConfig {
+        LlmConfig {
+            base_url: format!("http://{}/v1", self.addr),
+            concurrency,
+            ..LlmConfig::default()
+        }
+    }
+
+    fn nodes(&self) -> usize {
+        self.node_calls.load(Ordering::SeqCst)
+    }
+
+    async fn handle(self: Arc<Self>, mut sock: TcpStream) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let (body_start, body_len) = loop {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                break (i + 4, len);
+            }
+        };
+        while buf.len() < body_start + body_len {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let head = String::from_utf8_lossy(&buf[..body_start]).into_owned();
+        let body = String::from_utf8_lossy(&buf[body_start..body_start + body_len]).into_owned();
+        let reply = if head.starts_with("GET ") {
+            r#"{"object":"list","data":[{"id":"mock-model"}]}"#.to_owned()
+        } else {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+            let community = body.contains(&COMMUNITY_PROMPT[..30]);
+            let counter = if community {
+                &self.community_calls
+            } else {
+                &self.node_calls
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            serde_json::json!({"choices": [{"message": {"role": "assistant", "content": format!("\"{ANSWER}\"\n")}}]})
+                .to_string()
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        let _ = sock.write_all(response.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    }
+}
+
+/// `n` distinct four-line functions calling each other in a ring.
+fn write_repo(root: &Path, n: usize) {
+    let src: String = (0..n)
+        .map(|i| {
+            format!(
+                "pub fn stage_{i}(x: u32) -> u32 {{\n    let y = x + {i};\n    stage_{}(y)\n}}\n\n",
+                (i + 1) % n
+            )
+        })
+        .collect();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), src).unwrap();
+}
+
+fn index(root: &Path) -> (CodeGraph, GraphStore) {
+    let g = CodeGraph::build(&scan(root).unwrap().files);
+    let store = GraphStore::open_or_create(&GraphStore::default_path(root)).unwrap();
+    store.save_full_graph(&g, root).unwrap();
+    (g, store)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_semantic_cache_deduplication() {
+    let mock = Mock::start(Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_repo(root, 4);
+    let (g, store) = index(root);
+
+    let first = enrich(&g, root, &store, &mock.config(4)).await.unwrap();
+    assert_eq!(mock.nodes(), 4);
+    assert_eq!((first.cached, first.summarized, first.failed), (0, 4, 0));
+
+    // Change one body, and add a comment above another (its text, so its hash, is unchanged).
+    let src = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    let src = src
+        .replace("x + 1;", "x * 7;")
+        .replace("pub fn stage_2", "// Hot path.\npub fn stage_2");
+    fs::write(root.join("src/lib.rs"), src).unwrap();
+    let mut g = g;
+    let st = g.update_file(root, "src/lib.rs").unwrap();
+    store.apply(&g, &st).unwrap();
+
+    let second = enrich(&g, root, &store, &mock.config(4)).await.unwrap();
+    assert_eq!(
+        mock.nodes(),
+        5,
+        "only the edited function goes back to the model"
+    );
+    assert_eq!((second.cached, second.summarized), (3, 1));
+
+    let summaries = cached_summaries(&g, &store).unwrap();
+    assert_eq!(summaries.nodes.len(), 4);
+    assert!(
+        summaries.nodes.values().all(|s| s == ANSWER),
+        "answers are cleaned"
+    );
+    assert!(!summaries.communities.is_empty());
+}
+
+#[tokio::test]
+async fn test_graceful_fallback_when_llm_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_repo(root, 4);
+    let (g, store) = index(root);
+    let nodes_before = g.graph().node_count();
+    let cfg = LlmConfig {
+        base_url: "http://127.0.0.1:1/v1".to_owned(),
+        ..LlmConfig::default()
+    };
+    let started = Instant::now();
+    let st = enrich(&g, root, &store, &cfg).await.unwrap();
+    assert!(st.offline);
+    assert_eq!(st.summarized + st.failed, 0);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(cached_summaries(&g, &store).unwrap().nodes.is_empty());
+    let reloaded = store.load_graph().unwrap().unwrap();
+    assert_eq!(reloaded.graph().node_count(), nodes_before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrency_limit_respected() {
+    let mock = Mock::start(Duration::from_millis(60)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_repo(root, 10);
+    let (g, store) = index(root);
+    let st = enrich(&g, root, &store, &mock.config(2)).await.unwrap();
+    assert_eq!(st.summarized, 10);
+    assert_eq!(mock.nodes(), 10);
+    assert_eq!(mock.max_in_flight.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_dsl_with_summaries_respects_token_budget() {
+    let mock = Mock::start(Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_repo(root, 12);
+    let (g, store) = index(root);
+    enrich(&g, root, &store, &mock.config(4)).await.unwrap();
+    let summaries = cached_summaries(&g, &store).unwrap();
+
+    for budget in [150, 300, 800] {
+        let r = slice_subgraph(
+            &g,
+            &SliceQuery {
+                seeds: vec!["stage_3".to_owned()],
+                token_budget: budget,
+                summaries: summaries.clone(),
+                ..SliceQuery::default()
+            },
+        );
+        assert!(r.tokens <= budget && count_tokens(&r.dsl) == r.tokens);
+        assert!(!r.nodes.is_empty());
+        assert!(
+            r.dsl.contains("# NODES (id|kind|comm|loc|sig|sum)"),
+            "{}",
+            r.dsl
+        );
+        assert!(r.dsl.contains(&format!("|{ANSWER}\n")));
+    }
+    let plain = slice_subgraph(
+        &g,
+        &SliceQuery {
+            seeds: vec!["stage_3".to_owned()],
+            summaries: Summaries::default(),
+            ..SliceQuery::default()
+        },
+    );
+    assert!(plain.dsl.contains("# NODES (id|kind|comm|loc|sig)\n"));
+    assert!(!plain.dsl.contains(ANSWER));
+}

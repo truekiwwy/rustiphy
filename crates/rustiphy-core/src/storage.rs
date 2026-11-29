@@ -144,6 +144,35 @@ impl GraphStore {
         Ok(())
     }
 
+    /// Cached summaries for the given content hashes; missing keys are absent.
+    pub fn semantic_get(&self, keys: &[[u8; 32]]) -> Result<HashMap<[u8; 32], String>, CoreError> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(SEMANTIC_CACHE)?;
+        let mut out = HashMap::new();
+        for key in keys {
+            if let Some(v) = table.get(key)? {
+                out.insert(*key, v.value().to_owned());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stores summaries in one durable transaction: they cost GPU time to redo.
+    pub fn semantic_put(&self, entries: &[([u8; 32], String)]) -> Result<(), CoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut table = txn.open_table(SEMANTIC_CACHE)?;
+            for (key, summary) in entries {
+                table.insert(key, summary.as_str())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     /// Makes every previous commit durable.
     pub fn flush(&self) -> Result<(), CoreError> {
         let mut txn = self.db.begin_write()?;

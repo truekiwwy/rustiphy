@@ -18,7 +18,11 @@ notify-debouncer-mini.workspace = true
 rayon.workspace = true
 rustiphy-compact.workspace = true
 rustiphy-core.workspace = true
+rustiphy-llm.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

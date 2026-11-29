@@ -12,7 +12,7 @@ use petgraph::stable_graph::NodeIndex;
 use petgraph::visit::EdgeRef;
 use rustiphy_core::{CodeGraph, EdgeKind};
 
-use crate::dsl::{self, Header};
+use crate::dsl::{self, Header, Summaries};
 use crate::tokens::count_tokens;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -35,8 +35,8 @@ pub struct SliceQuery {
     pub direction: TraversalDirection,
     /// Repository name for the META line.
     pub repo: String,
-    /// Node id -> one-sentence summary, when known.
-    pub summaries: HashMap<String, String>,
+    /// Cached descriptions; they count against the budget like everything else.
+    pub summaries: Summaries,
 }
 
 impl Default for SliceQuery {
@@ -47,7 +47,7 @@ impl Default for SliceQuery {
             token_budget: 1500,
             direction: TraversalDirection::Both,
             repo: String::new(),
-            summaries: HashMap::new(),
+            summaries: Summaries::default(),
         }
     }
 }
@@ -85,9 +85,7 @@ pub fn slice_subgraph(g: &CodeGraph, q: &SliceQuery) -> SliceResult {
     let candidates = rank(g, &seeds, q.max_depth, q.direction);
     let total = candidates.len();
     let labels = dsl::community_labels(g);
-    let with_summary = candidates
-        .iter()
-        .any(|&n| q.summaries.contains_key(&g.graph()[n].id));
+    let with_summary = candidates.iter().any(|&n| q.summaries.node(g, n).is_some());
     let header = |truncated: usize| Header {
         repo: &q.repo,
         total_nodes: g.graph().node_count(),
@@ -122,12 +120,13 @@ pub fn slice_subgraph(g: &CodeGraph, q: &SliceQuery) -> SliceResult {
             v,
             included.len(),
             ca,
-            with_summary.then(|| q.summaries.get(&g.graph()[v].id).map(String::as_str)),
+            q.summaries.node(g, v),
         ));
         if !comm_alias.contains_key(&c) {
             cost += 1 + count_tokens(&dsl::community_line(
                 ca,
                 labels.get(&c).map_or("", String::as_str),
+                q.summaries.community(c),
             ));
         }
         let me = included.len();

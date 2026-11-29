@@ -21,16 +21,16 @@ pub fn repo_name(root: &Path) -> String {
     )
 }
 
-/// The stored index refreshed against disk, or a graph built in memory when
-/// there is no usable index. Never creates an index.
-pub fn load(root: &Path) -> Result<CodeGraph> {
+/// The stored index refreshed against disk, with its store, or a graph built
+/// in memory when there is no usable index. Never creates an index.
+pub fn load(root: &Path) -> Result<(CodeGraph, Option<GraphStore>)> {
     let db = GraphStore::default_path(root);
     if db.is_file() {
         match GraphStore::open_or_create(&db) {
             Ok(store) => {
                 if let Some(mut g) = store.load_graph()? {
                     reconcile(&mut g, &store, root)?;
-                    return Ok(g);
+                    return Ok((g, Some(store)));
                 }
             }
             // Usually `rustiphy watch` holding the lock.
@@ -38,7 +38,7 @@ pub fn load(root: &Path) -> Result<CodeGraph> {
         }
     }
     let scan = scan(root)?;
-    Ok(CodeGraph::build(&scan.files))
+    Ok((CodeGraph::build(&scan.files), None))
 }
 
 /// Re-checks every file against its stored hash and persists what changed.

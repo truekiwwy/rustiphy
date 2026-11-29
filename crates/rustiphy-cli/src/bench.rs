@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::Result;
 use petgraph::Direction;
 use rayon::prelude::*;
-use rustiphy_compact::dsl::{self, Header};
+use rustiphy_compact::dsl::{self, Header, Summaries};
 use rustiphy_compact::{SliceQuery, count_tokens, skeletonize_file, slice_subgraph};
 use rustiphy_core::NodeKind;
 use rustiphy_core::scan::{read_source, source_files};
@@ -27,7 +27,7 @@ pub fn run(path: &Path) -> Result<()> {
     let started = Instant::now();
     let root = repo_root(path)?;
     let repo = repo_name(&root);
-    let g = index::load(&root)?;
+    let (g, _) = index::load(&root)?;
     let (files, _) = source_files(&root)?;
 
     let sources: Vec<(String, String)> = files
@@ -47,7 +47,7 @@ pub fn run(path: &Path) -> Result<()> {
         budget: None,
         truncated: 0,
     };
-    let full_dsl = count_tokens(&dsl::render(&g, &all, &header, &HashMap::new()));
+    let full_dsl = count_tokens(&dsl::render(&g, &all, &header, &Summaries::default()));
     let full_json = count_tokens(&dsl::render_json(&g, &all));
 
     let mut by_size: Vec<&(String, String)> = sources.iter().collect();

@@ -27,10 +27,7 @@ pub fn skeletonize_file(
     focus_symbols: &[String],
 ) -> Result<SkeletonResult, CompactError> {
     let tree = lang.parse(source).ok_or(CompactError::Parse)?;
-    let focus: Vec<&str> = focus_symbols
-        .iter()
-        .filter_map(|s| s.rsplit([':', '.']).next())
-        .collect();
+    let focus: Vec<(Option<&str>, &str)> = focus_symbols.iter().map(|s| split_focus(s)).collect();
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut kept: Vec<Range<usize>> = Vec::new();
     let mut doc_row: Option<usize> = None;
@@ -40,7 +37,13 @@ pub fn skeletonize_file(
         let mut descend = true;
         if let Some(body) = n.is_named().then(|| function_body(lang, n)).flatten() {
             descend = false;
-            if function_name(n, source).is_some_and(|name| focus.contains(&name)) {
+            let focused = function_name(n, source).is_some_and(|name| {
+                let owner = enclosing_type(n, source);
+                focus
+                    .iter()
+                    .any(|&(o, f)| f == name && o.is_none_or(|o| owner == Some(o)))
+            });
+            if focused {
                 kept.push(n.byte_range());
             } else {
                 edits.push((body.byte_range(), stub(lang, n, body, source)));
@@ -116,6 +119,51 @@ fn function_body(lang: Lang, n: Ts) -> Option<Ts> {
     };
     let body = n.child_by_field_name("body").filter(|_| is_fn)?;
     matches!(body.kind(), "block" | "statement_block").then_some(body)
+}
+
+/// `Foo::bar` / `Foo.bar` -> `(Some("Foo"), "bar")`; `bar` -> `(None, "bar")`.
+fn split_focus(s: &str) -> (Option<&str>, &str) {
+    let cut = ["::", "."]
+        .into_iter()
+        .filter_map(|sep| s.rfind(sep).map(|i| (i, sep.len())))
+        .max();
+    match cut {
+        Some((i, len)) => {
+            let owner = s[..i].rsplit([':', '.']).next().filter(|o| !o.is_empty());
+            (owner, &s[i + len..])
+        }
+        None => (None, s),
+    }
+}
+
+/// Name of the nearest enclosing `impl`, `trait` or class.
+fn enclosing_type<'s>(n: Ts, src: &'s str) -> Option<&'s str> {
+    let mut cur = n.parent();
+    while let Some(p) = cur {
+        let name = match p.kind() {
+            "impl_item" => p.child_by_field_name("type").map(|mut t| {
+                // `Foo<T>` -> `Foo`, `a::Foo` -> `Foo`.
+                while let Some(inner) = t
+                    .child_by_field_name("type")
+                    .or_else(|| t.child_by_field_name("name"))
+                {
+                    t = inner;
+                }
+                t
+            }),
+            "trait_item"
+            | "class_definition"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "class" => p.child_by_field_name("name"),
+            _ => None,
+        };
+        if let Some(name) = name {
+            return Some(&src[name.byte_range()]);
+        }
+        cur = p.parent();
+    }
+    None
 }
 
 fn function_name<'s>(n: Ts, src: &'s str) -> Option<&'s str> {
@@ -368,6 +416,54 @@ def helper(x): return x + 1
         assert_eq!(
             r.code,
             "/** Adds. */\nexport function add(a, b) { /* ... */ }\nclass K { m() { /* ... */ } }\nconst f = (x) => { return x; };\nconst g = (x) => x * 2;\n"
+        );
+    }
+
+    #[test]
+    fn test_skeleton_scoped_focus_and_dsl_owner_sig() {
+        let src = "struct Foo;\nimpl Foo {\n    fn bar(&self) -> u8 { 1 }\n}\nstruct Other;\nimpl<T> Other {\n    fn bar(&self) -> u8 { 2 }\n}\nfn bar() -> u8 { 3 }\n";
+        let scoped = skeletonize_file(src, Lang::Rust, &["Foo::bar".to_owned()])
+            .unwrap()
+            .code;
+        assert!(scoped.contains("fn bar(&self) -> u8 { 1 }"), "{scoped}");
+        assert!(
+            !scoped.contains("{ 2 }") && !scoped.contains("{ 3 }"),
+            "{scoped}"
+        );
+        let any = skeletonize_file(src, Lang::Rust, &["bar".to_owned()])
+            .unwrap()
+            .code;
+        assert!(any.contains("{ 1 }") && any.contains("{ 2 }") && any.contains("{ 3 }"));
+
+        let py = "class Foo:\n    def bar(self):\n        return 1\n\nclass Other:\n    def bar(self):\n        return 2\n";
+        let scoped = skeletonize_file(py, Lang::Python, &["Foo.bar".to_owned()])
+            .unwrap()
+            .code;
+        assert!(
+            scoped.contains("return 1") && !scoped.contains("return 2"),
+            "{scoped}"
+        );
+
+        let g = rustiphy_core::CodeGraph::build(&[
+            rustiphy_core::extract("a.rs", Lang::Rust, src).unwrap()
+        ]);
+        let sigs: Vec<String> = g
+            .nodes_by_id()
+            .map(|i| crate::dsl::signature(&g.graph()[i]))
+            .collect();
+        assert!(
+            sigs.contains(&"Foo::fn bar(&self) -> u8".to_owned()),
+            "{sigs:?}"
+        );
+        assert!(sigs.contains(&"Other::fn bar(&self) -> u8".to_owned()));
+        assert!(sigs.contains(&"fn bar() -> u8".to_owned()));
+        let pg =
+            rustiphy_core::CodeGraph::build(&[
+                rustiphy_core::extract("a.py", Lang::Python, py).unwrap()
+            ]);
+        assert!(
+            pg.nodes_by_id()
+                .any(|i| crate::dsl::signature(&pg.graph()[i]) == "Foo.def bar(self)")
         );
     }
 }
