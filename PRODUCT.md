@@ -8,7 +8,7 @@ web
 
 ## Stack
 
-One self-contained HTML file (`assets/viewer.html`) with inline CSS and vanilla JS, embedded in
+One self-contained HTML file (`crates/rustiphy-cli/assets/viewer.html`) with inline CSS and vanilla JS, embedded in
 the `rustiphy` binary with `include_str!` and served by `rustiphy view` on 127.0.0.1. No build
 step, no npm, no CDN: it must work fully offline.
 

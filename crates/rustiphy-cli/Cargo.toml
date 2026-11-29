@@ -1,11 +1,12 @@
 [package]
-name = "rustify"
+name = "rustiphy"
 description = "Token-efficient code graph for AI agents: index, watch and serve a repository over MCP"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-repository = "https://github.com/truekiwwy/rustify"
+repository.workspace = true
+readme.workspace = true
 keywords = ["mcp", "code-graph", "tree-sitter", "llm", "agents"]
 categories = ["command-line-utilities", "development-tools"]
 

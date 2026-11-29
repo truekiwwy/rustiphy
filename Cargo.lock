@@ -1531,7 +1531,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustify"
+name = "rustiphy"
 version = "0.1.0"
 dependencies = [
  "anyhow",

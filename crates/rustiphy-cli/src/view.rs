@@ -14,7 +14,7 @@ use tiny_http::{Header, Request, Response, Server};
 
 use crate::index::{self, repo_name, repo_root};
 
-const PAGE: &str = include_str!("../../../assets/viewer.html");
+const PAGE: &str = include_str!("../assets/viewer.html");
 /// Ports tried after the requested one before falling back to any free port.
 const PORT_ATTEMPTS: u16 = 20;
 
