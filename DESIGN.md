@@ -86,7 +86,7 @@ The screen is a working tool first: a search-first rail, the drawing in the midd
 **Key Characteristics:**
 - One line weight (1px) for every rule, border, grid line and control track.
 - Amber means "in the agent's slice or selected", never decoration.
-- Communities are islands separated by ground alone, at fixed positions.
+- Communities are organic clusters shaped by real links, at fixed positions.
 - Measurements (ids, locations, signatures, token counts) are set in monospace with tabular figures.
 
 ## Colors
@@ -120,7 +120,7 @@ A two-ink drawing per scheme, plus one reserved amber.
 - **Title** (650, 18px): the selected symbol's name at the top of the inspector.
 - **Headline** (650, 15px): the repository name in the rail.
 - **Body** (400, 14px, 1.45): summaries, hints, list names.
-- **Label** (650, 11px, 0.1em, uppercase): section heads, title-block field names, island titles on the canvas.
+- **Label** (650, 11px, 0.1em, uppercase): section heads, title-block field names, community titles on the canvas.
 - **Code** (400, 12.5px, tabular figures): ids, file:line, signatures, slice DSL (11.5px), token readouts.
 
 ### Named Rules
@@ -132,14 +132,14 @@ Three columns on desktop: a 290px rail (search, filters, hub roster), the drawin
 
 Spacing runs on a small scale: 4px inside rows, 8px between controls, 16 to 18px of panel padding, 26px above a section head and 8px below it.
 
-The drawing itself is deterministic: communities are placed largest first along a spiral, each as a sunflower of nodes with hubs at the centre. Filters dim or hide marks but never move them.
+The drawing itself is deterministic: a seeded force-directed layout places communities by the links between them, then pulls each node toward its linked neighbours and, softly, toward its community. Node size follows degree; hubs carry a faint halo. Filters dim or hide marks but never move them. Names appear by zoom level: community titles when far, hubs and the slice at middle range, every symbol up close.
 
 ### Named Rules
 **The Fixed Registration Rule.** A node keeps its position across reloads and filters. Change what is shown, never where it is.
 
 ## Elevation & Depth
 
-Flat. There are no shadows; depth is one tonal step between the sheet and the panels, and 1px seams between regions. Text over the drawing (island titles, node names) sits on a plate of ground colour or a ground-coloured halo, never on a shadow.
+Flat. There are no shadows; depth is one tonal step between the sheet and the panels, and 1px seams between regions. Text over the drawing (community titles, node names) sits on a plate of ground colour or a ground-coloured halo, never on a shadow.
 
 ## Shapes
 

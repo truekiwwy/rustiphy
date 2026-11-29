@@ -21,7 +21,7 @@ OWN-WORLD: Dark scheme is cyanotype: Prussian blue ground, pale blue-white hairl
 
 STORY: The visitor types a symbol, picks it, sees where it lives and what touches it, previews the exact slice an agent would get, adjusts the budget, copies the slice or the CLI command.
 
-FIRST VIEWPORT: Left rail 280px: search field first with results under it, kind and community filters, ranked hub roster (kind, name, degree, file). Center: canvas with communities as islands separated by ground only, labelled like sheets; edges appear only around the selection. Right panel 380px as a title block: id, file:line, kind, signature, summary, callers, callees, then the slice preview. Signature move: the token budget drawn as a drafting dimension line with arrowheads and a live exact readout (used / budget) that redraws as the budget slider moves.
+FIRST VIEWPORT: Left rail 280px: search field first with results under it, kind and community filters, ranked hub roster (kind, name, degree, file). Center: canvas with a force-directed graph where linked symbols cluster by community, labelled like sheets; all links drawn faintly, the selection's links in amber. Right panel 380px as a title block: id, file:line, kind, signature, summary, callers, callees, then the slice preview. Signature move: the token budget drawn as a drafting dimension line with arrowheads and a live exact readout (used / budget) that redraws as the budget slider moves.
 
 FORM: Blueprint / Whiteprint, grounded candidate 4 of 7. Raises: fixed registration from the botanical folio (positions never move on filter); ground-only separation from the zoo guide map; ranked roster with identical furniture from the goods catalog; live readout from the type specimen. seed:ab84bb4d05a2e6af
 

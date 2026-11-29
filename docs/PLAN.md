@@ -77,7 +77,7 @@ Errors: `thiserror` in libraries, `anyhow` in the CLI only.
      Tools: get_architecture_map, get_context_slice, get_file_skeleton (paths confined to the
      repository), find_callers, search_symbols.
    - `rustiphy view`: tiny_http on 127.0.0.1 only, Host header checked against DNS rebinding,
-     `assets/viewer.html` embedded with `include_str!`. Deterministic community islands, so
+     `assets/viewer.html` embedded with `include_str!`. Deterministic seeded force layout, so
      filtering never moves a node; the slice preview is the same slicer and token count the
      MCP tools return.
    - Semantic cache keys include the model name; `enrich` reconciles the graph with the disk

@@ -280,7 +280,7 @@ kbd {
   </aside>
 
   <main class="stage" id="stage">
-    <canvas id="canvas" aria-label="Code graph: communities as islands, click a symbol to inspect it"></canvas>
+    <canvas id="canvas" aria-label="Code graph: linked symbols cluster by community, click a symbol to inspect it"></canvas>
     <div class="overlay" id="overlay">Loading graph</div>
     <div class="tip" id="tip"></div>
     <div class="notice" id="notice"></div>
@@ -302,27 +302,42 @@ kbd {
 "use strict";
 const KINDS = ["fn", "method", "struct", "class", "enum", "trait", "iface", "type", "mod", "file"];
 const TYPE_KINDS = new Set(["struct", "class", "enum", "trait", "iface", "type"]);
-const SPACING = 6;
 const GOLDEN = 2.399963229728653;
+const TAU = Math.PI * 2;
 const LARGE_GRAPH = 15000;
+// Spring strength per edge kind: containment only keeps a file near its symbols.
+const LINK_STRENGTH = { calls: 1, implements: 1, inherits: 1, imports: 0.6, contains: 0.2 };
+const GAP = 12;   // free space kept between two nodes
+const REST = 22;  // spring length on top of the two radii
+// Level of detail: below FAR only shapes and community names, below NEAR only hub names.
+const FAR = 0.45, NEAR = 1.1;
+const EASE = 0.3;
+const LABEL_FONT = "11px ";
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("canvas");
 const ctx = canvas.getContext("2d");
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const state = {
   data: null, nodes: [], out: [], inc: [], degree: [], x: null, y: null, islands: [],
   byId: new Map(), commLabel: new Map(), visible: null,
   selected: -1, hover: -1, slice: new Set(),
-  view: { x: 0, y: 0, z: 1 }, dirty: true, colors: {},
+  view: { x: 0, y: 0, z: 1 }, target: { x: 0, y: 0, z: 1 }, anchor: null, raf: 0, colors: {},
   depth: 2, budget: 1500, sliceSeq: 0,
 };
+
+// Every change asks for one frame; nothing draws synchronously.
+function redraw() {
+  if (!state.raf) state.raf = requestAnimationFrame(draw);
+}
 
 function readColors() {
   const s = getComputedStyle(document.documentElement);
   for (const k of ["ground", "line", "muted", "seam", "grid-minor", "grid-major", "node", "accent"]) {
     state.colors[k] = s.getPropertyValue("--" + k).trim();
   }
-  state.dirty = true;
+  state.font = getComputedStyle(document.body).fontFamily;
+  redraw();
 }
 matchMedia("(prefers-color-scheme: light)").addEventListener("change", readColors);
 
@@ -360,6 +375,9 @@ async function load() {
     state.inc[t].push([s, k]);
   }
   state.degree = state.out.map((o, i) => o.length + state.inc[i].length);
+  state.byDegree = Int32Array.from(state.degree.keys()).sort((a, b) => state.degree[b] - state.degree[a] || a - b);
+  // Hubs: the top 2 percent by degree, at least ten nodes.
+  state.hubMin = n ? Math.max(2, state.degree[state.byDegree[Math.min(n - 1, Math.max(10, Math.floor(n * 0.02)))]]) : Infinity;
   data.nodes.forEach((node, i) => {
     state.byId.set(node.id, i);
     node.lname = node.name.toLowerCase();
@@ -391,43 +409,195 @@ async function load() {
   if (state.byId.has(fromHash)) select(state.byId.get(fromHash), true);
 }
 
-// Islands: one per community, largest first, packed along a spiral. Inside an
-// island, nodes sit on a sunflower pattern with hubs at the centre. Positions
-// depend only on the data, so they never move when filters change.
-function layout() {
-  const n = state.nodes.length;
-  state.x = new Float32Array(n);
-  state.y = new Float32Array(n);
-  const groups = new Map();
-  state.nodes.forEach((node, i) => {
-    const c = node.comm ?? -1;
-    if (!groups.has(c)) groups.set(c, []);
-    groups.get(c).push(i);
-  });
-  const ordered = [...groups.entries()].sort((a, b) => b[1].length - a[1].length || a[0] - b[0]);
-  const placed = [];
-  for (const [comm, members] of ordered) {
-    members.sort((a, b) => state.degree[b] - state.degree[a] || (state.nodes[a].id < state.nodes[b].id ? -1 : 1));
-    const r = SPACING * Math.sqrt(members.length) + 10;
-    let cx = 0, cy = 0;
-    if (placed.length) {
-      const gap = 26;
-      for (let k = 1; ; k++) {
-        const a = k * 0.32;
-        const d = 6 * a;
-        cx = Math.cos(a) * d * 3;
-        cy = Math.sin(a) * d * 2;
-        if (placed.every((p) => Math.hypot(p.x - cx, p.y - cy) >= p.r + r + gap)) break;
+// Deterministic generator: the same graph always gets the same drawing.
+function rng(seed) {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Springs between linked bodies with the degree normalisation of d3-force (a hub is not
+// collapsed onto its leaves), a pull toward each body's anchor, then collision.
+function relax(b, steps, rand) {
+  const { n, x, y, r, s, t, w, bias, len, ax, ay, pull, gap } = b;
+  const vx = new Float32Array(n), vy = new Float32Array(n);
+  for (let step = 0; step < steps; step++) {
+    const alpha = 1 - step / steps;
+    for (let e = 0; e < s.length; e++) {
+      const a = s[e], c = t[e];
+      const dx = x[c] - x[a], dy = y[c] - y[a];
+      const d = Math.sqrt(dx * dx + dy * dy) || 1e-3;
+      const f = ((d - len[e]) / d) * w[e] * alpha;
+      const k = bias[e];
+      vx[c] -= dx * f * k; vy[c] -= dy * f * k;
+      vx[a] += dx * f * (1 - k); vy[a] += dy * f * (1 - k);
+    }
+    for (let i = 0; i < n; i++) {
+      vx[i] = (vx[i] + (ax[i] - x[i]) * pull * alpha) * 0.6;
+      vy[i] = (vy[i] + (ay[i] - y[i]) * pull * alpha) * 0.6;
+      x[i] += vx[i];
+      y[i] += vy[i];
+    }
+    collide(b, gap, 0.5, rand);
+  }
+}
+
+const FORWARD_X = [1, -1, 0, 1], FORWARD_Y = [0, 1, 1, 1];
+
+// Pushes apart bodies closer than their radii plus a gap. Candidates come from a
+// uniform grid (cell = largest reach), so a pass is O(n) rather than O(n^2).
+function collide(b, gap, strength, rand) {
+  const { n, x, y, r } = b;
+  if (n < 2) return;
+  let maxR = 0, minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (let i = 0; i < n; i++) {
+    maxR = Math.max(maxR, r[i]);
+    minX = Math.min(minX, x[i]); maxX = Math.max(maxX, x[i]);
+    minY = Math.min(minY, y[i]); maxY = Math.max(maxY, y[i]);
+  }
+  let cell = 2 * maxR + gap, cols, rows;
+  do {
+    cols = Math.floor((maxX - minX) / cell) + 1;
+    rows = Math.floor((maxY - minY) / cell) + 1;
+    if (cols * rows > 1 << 20) cell *= 2;
+  } while (cols * rows > 1 << 20);
+  const start = new Int32Array(cols * rows + 1), items = new Int32Array(n), of = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    of[i] = Math.floor((y[i] - minY) / cell) * cols + Math.floor((x[i] - minX) / cell);
+    start[of[i] + 1]++;
+  }
+  for (let c = 0; c < cols * rows; c++) start[c + 1] += start[c];
+  const fill = start.slice(0, -1);
+  for (let i = 0; i < n; i++) items[fill[of[i]]++] = i;
+  const pair = (i, j) => {
+    let dx = x[j] - x[i], dy = y[j] - y[i];
+    const min = r[i] + r[j] + gap;
+    const d2 = dx * dx + dy * dy;
+    if (d2 >= min * min) return;
+    if (d2 === 0) { dx = rand() - 0.5; dy = rand() - 0.5; }
+    const d = Math.sqrt(dx * dx + dy * dy);
+    const push = ((min - d) / d) * strength;
+    // The larger body moves less.
+    const ri = r[i] * r[i], rj = r[j] * r[j], share = rj / (ri + rj);
+    x[i] -= dx * push * share; y[i] -= dy * push * share;
+    x[j] += dx * push * (1 - share); y[j] += dy * push * (1 - share);
+  };
+  for (let cy = 0; cy < rows; cy++) {
+    for (let cx = 0; cx < cols; cx++) {
+      const c = cy * cols + cx;
+      for (let a = start[c]; a < start[c + 1]; a++) {
+        const i = items[a];
+        for (let k = a + 1; k < start[c + 1]; k++) pair(i, items[k]);
+        // Forward neighbours only, so each pair of cells is visited once.
+        for (let f = 0; f < 4; f++) {
+          const nx = cx + FORWARD_X[f], ny = cy + FORWARD_Y[f];
+          if (nx < 0 || nx >= cols || ny >= rows) continue;
+          const o = ny * cols + nx;
+          for (let k = start[o]; k < start[o + 1]; k++) pair(i, items[k]);
+        }
       }
     }
-    placed.push({ comm, x: cx, y: cy, r, size: members.length });
-    members.forEach((idx, j) => {
-      const rad = SPACING * Math.sqrt(j + 0.5);
-      state.x[idx] = cx + rad * Math.cos(j * GOLDEN);
-      state.y[idx] = cy + rad * Math.sin(j * GOLDEN);
-    });
   }
-  state.islands = placed;
+}
+
+// Springs for a list of [a, b, strength] links, normalised by how many links each end has.
+function springs(n, links, rest) {
+  const count = new Float32Array(n);
+  for (const [a, b] of links) { count[a]++; count[b]++; }
+  const m = links.length;
+  const s = new Int32Array(m), t = new Int32Array(m), w = new Float32Array(m), bias = new Float32Array(m), len = new Float32Array(m);
+  links.forEach(([a, b, k], e) => {
+    s[e] = a; t[e] = b;
+    w[e] = k / Math.min(count[a], count[b]);
+    bias[e] = count[a] / (count[a] + count[b]);
+    len[e] = rest(a, b);
+  });
+  return { s, t, w, bias, len };
+}
+
+// Organic layout in two passes. First the communities, as discs sized by membership,
+// linked by the edges between them; then every node, pulled by its real edges and,
+// softly, toward its community's place. Positions depend only on the data, so they
+// never move when filters change.
+function layout() {
+  const n = state.nodes.length;
+  const rand = rng(n * 7919 + state.data.edges.length);
+  const comms = new Map();
+  state.data.communities.forEach((c, k) => comms.set(c.id, k));
+  const none = comms.size;
+  const commOf = new Int32Array(n);
+  state.nodes.forEach((node, i) => { commOf[i] = comms.has(node.comm) ? comms.get(node.comm) : none; });
+  const C = none + 1;
+  const size = new Float32Array(C);
+  for (let i = 0; i < n; i++) size[commOf[i]]++;
+
+  const between = new Map();
+  for (const [a, b] of state.data.edges) {
+    const ca = commOf[a], cb = commOf[b];
+    if (ca === cb) continue;
+    const key = Math.min(ca, cb) * C + Math.max(ca, cb);
+    between.set(key, (between.get(key) || 0) + 1);
+  }
+  const macroLinks = [...between].map(([key, count]) => [Math.floor(key / C), key % C, Math.min(1, Math.log1p(count) / 3)]);
+  const cr = Float32Array.from(size, (sz) => (sz ? 14 * Math.sqrt(sz) + 8 : 0));
+  const macro = {
+    n: C, r: cr, x: new Float32Array(C), y: new Float32Array(C),
+    ax: new Float32Array(C), ay: new Float32Array(C), pull: 0.01, gap: 24,
+    ...springs(C, macroLinks, (a, b) => cr[a] + cr[b] + 30),
+  };
+  const spread = 14 * Math.sqrt(n / C) + 8;
+  for (let k = 0; k < C; k++) {
+    macro.x[k] = Math.cos(k * GOLDEN) * spread * 2 * Math.sqrt(k + 0.5);
+    macro.y[k] = Math.sin(k * GOLDEN) * spread * 2 * Math.sqrt(k + 0.5);
+  }
+  relax(macro, 200, rand);
+
+  state.rw = Float32Array.from(state.degree, (d) => Math.min(14, 2 + Math.sqrt(d) * 0.8));
+  const links = [];
+  for (const [a, b, k] of state.data.edges) if (a !== b) links.push([a, b, LINK_STRENGTH[k] ?? 0.5]);
+  const micro = {
+    n, r: state.rw, x: new Float32Array(n), y: new Float32Array(n),
+    ax: new Float32Array(n), ay: new Float32Array(n), pull: 0.03, gap: GAP,
+    ...springs(n, links, (a, b) => state.rw[a] + state.rw[b] + REST),
+  };
+  for (let i = 0; i < n; i++) {
+    const k = commOf[i], a = rand() * TAU, d = Math.sqrt(rand()) * cr[k] * 0.8;
+    micro.ax[i] = macro.x[k];
+    micro.ay[i] = macro.y[k];
+    micro.x[i] = macro.x[k] + Math.cos(a) * d;
+    micro.y[i] = macro.y[k] + Math.sin(a) * d;
+  }
+  // Fewer steps on big graphs keeps the whole layout near 300 ms.
+  relax(micro, Math.round(Math.min(250, Math.max(60, 2e6 / (n + links.length + 1)))), rand);
+  state.x = micro.x;
+  state.y = micro.y;
+  state.px = new Float32Array(n);
+  state.py = new Float32Array(n);
+  state.lw = new Float32Array(n).fill(-1);
+  // Containment is implied by proximity; only real links are drawn.
+  const drawn = state.data.edges.filter(([a, b, k]) => a !== b && k !== "contains");
+  state.ea = Int32Array.from(drawn, (e) => e[0]);
+  state.eb = Int32Array.from(drawn, (e) => e[1]);
+
+  // Community extents, for labels and fitting.
+  const sx = new Float64Array(C), sy = new Float64Array(C), s2 = new Float64Array(C);
+  for (let i = 0; i < n; i++) { sx[commOf[i]] += state.x[i]; sy[commOf[i]] += state.y[i]; }
+  for (let i = 0; i < n; i++) {
+    const k = commOf[i];
+    s2[k] += (state.x[i] - sx[k] / size[k]) ** 2 + (state.y[i] - sy[k] / size[k]) ** 2;
+  }
+  state.islands = state.data.communities
+    .map((c, k) => ({ comm: c.id, x: sx[k] / size[k], y: sy[k] / size[k], r: 1.5 * Math.sqrt(s2[k] / size[k]) + 10, size: size[k] }))
+    .filter((p) => p.size);
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (let i = 0; i < n; i++) {
+    minX = Math.min(minX, state.x[i]); maxX = Math.max(maxX, state.x[i]);
+    minY = Math.min(minY, state.y[i]); maxY = Math.max(maxY, state.y[i]);
+  }
+  state.bounds = { minX, minY, maxX, maxY };
   // Spatial hash for hit testing.
   state.cell = 24;
   state.grid = new Map();
@@ -451,7 +621,7 @@ function applyFilters() {
   for (let i = 0; i < n; i++) state.visible[i] = passes(i) ? 1 : 0;
   renderHubs();
   renderResults();
-  state.dirty = true;
+  redraw();
 }
 
 function renderHubs() {
@@ -540,7 +710,7 @@ function select(i, keepHash, fromCanvas) {
   state.selected = i;
   state.slice = new Set();
   state.lastSlice = null;
-  state.dirty = true;
+  redraw();
   if (i < 0) {
     if (!keepHash) history.replaceState(null, "", location.pathname);
     $("inspector").replaceChildren(...emptyInspector());
@@ -720,7 +890,7 @@ async function fetchSlice() {
   $("slice-status").classList.remove("error");
   $("slice-status").textContent = `What get_context_slice returns for this symbol at depth ${state.depth}.`;
   state.slice = new Set(slice.nodes.map((id) => state.byId.get(id)).filter((x) => x !== undefined));
-  state.dirty = true;
+  redraw();
 }
 
 // ---------- Canvas ----------
@@ -730,32 +900,33 @@ function resize() {
   const dpr = window.devicePixelRatio || 1;
   canvas.width = Math.max(1, Math.round(r.width * dpr));
   canvas.height = Math.max(1, Math.round(r.height * dpr));
-  state.dirty = true;
+  redraw();
 }
 new ResizeObserver(resize).observe($("stage"));
 
+// Views move toward a target over a few frames; `instant` is for dragging.
+function setTarget(x, y, z, instant) {
+  state.target = { x, y, z };
+  state.anchor = null;
+  if (instant) state.view = { x, y, z };
+  redraw();
+}
+
 function fit() {
-  if (!state.islands.length) return;
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (const p of state.islands) {
-    minX = Math.min(minX, p.x - p.r); maxX = Math.max(maxX, p.x + p.r);
-    minY = Math.min(minY, p.y - p.r - 16); maxY = Math.max(maxY, p.y + p.r);
-  }
+  if (!state.nodes.length) return;
+  const { minX, minY, maxX, maxY } = state.bounds;
   const r = canvas.getBoundingClientRect();
-  const z = Math.min(r.width / (maxX - minX + 40), r.height / (maxY - minY + 40));
-  state.view = { z, x: r.width / 2 - ((minX + maxX) / 2) * z, y: r.height / 2 - ((minY + maxY) / 2) * z };
-  state.dirty = true;
+  const z = Math.min(r.width / (maxX - minX + 60), r.height / (maxY - minY + 60));
+  setTarget(r.width / 2 - ((minX + maxX) / 2) * z, r.height / 2 - ((minY + maxY) / 2) * z, z);
 }
 
 function centerOn(i) {
   const r = canvas.getBoundingClientRect();
-  const v = state.view;
-  const sx = state.x[i] * v.z + v.x, sy = state.y[i] * v.z + v.y;
+  const t = state.target;
+  const sx = state.x[i] * t.z + t.x, sy = state.y[i] * t.z + t.y;
   if (sx < 40 || sy < 40 || sx > r.width - 40 || sy > r.height - 40) {
-    v.x = r.width / 2 - state.x[i] * v.z;
-    v.y = r.height / 2 - state.y[i] * v.z;
-  }
-  state.dirty = true;
+    setTarget(r.width / 2 - state.x[i] * t.z, r.height / 2 - state.y[i] * t.z, t.z);
+  } else redraw();
 }
 
 // Zoom onto a symbol and its direct links, close enough to read their names.
@@ -768,38 +939,57 @@ function frame(i) {
   }
   const r = canvas.getBoundingClientRect();
   const pad = 90;
-  const z = Math.min(4, (r.width - pad * 2) / Math.max(1, maxX - minX), (r.height - pad * 2) / Math.max(1, maxY - minY));
-  state.view.z = Math.max(z, 0.05);
-  state.view.x = r.width / 2 - ((minX + maxX) / 2) * state.view.z;
-  state.view.y = r.height / 2 - ((minY + maxY) / 2) * state.view.z;
-  state.dirty = true;
+  const z = Math.max(0.05, Math.min(4, (r.width - pad * 2) / Math.max(1, maxX - minX), (r.height - pad * 2) / Math.max(1, maxY - minY)));
+  setTarget(r.width / 2 - ((minX + maxX) / 2) * z, r.height / 2 - ((minY + maxY) / 2) * z, z);
 }
 
 function neighbours(i) {
   return [...state.out[i], ...state.inc[i]].filter(([, k]) => k !== "contains").map(([j]) => j);
 }
 
+// World size up to a zoom of 1.6, then constant: a hub stays a dot, not a disc.
 function nodeRadius(i, z) {
-  const base = 1.3 + Math.min(3.2, Math.log2(state.degree[i] + 1) * 0.55);
-  return Math.max(1.1, Math.min(9, base * Math.sqrt(z)));
+  return Math.max(1.2, state.rw[i] * Math.min(z, 1.6));
+}
+
+// One easing step toward the target; true while still moving. A wheel zoom keeps the
+// world point under the pointer fixed on every intermediate frame.
+function ease() {
+  const v = state.view, t = state.target;
+  const settled = Math.abs(Math.log(t.z / v.z)) < 1e-3 && Math.abs(t.x - v.x) < 0.5 && Math.abs(t.y - v.y) < 0.5;
+  if (settled || reducedMotion.matches) {
+    state.view = { ...t };
+    state.anchor = null;
+    return false;
+  }
+  v.z *= Math.pow(t.z / v.z, EASE);
+  const a = state.anchor;
+  if (a) {
+    v.x = a.px - a.wx * v.z;
+    v.y = a.py - a.wy * v.z;
+  } else {
+    v.x += (t.x - v.x) * EASE;
+    v.y += (t.y - v.y) * EASE;
+  }
+  return true;
 }
 
 function draw() {
-  requestAnimationFrame(draw);
-  if (!state.dirty || !state.x) return;
-  state.dirty = false;
+  state.raf = 0;
+  if (!state.x) return;
+  if (ease()) redraw();
   const c = state.colors;
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.width / dpr, h = canvas.height / dpr;
-  const v = state.view;
+  const v = state.view, z = v.z;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = c.ground;
   ctx.fillRect(0, 0, w, h);
 
-  // Drawing-sheet grid: minor every 24 units, major every 120.
+  // Drawing-sheet grid: minor every 24 units, major every 120; no minor grid when far.
   for (const [step, color] of [[24, c["grid-minor"]], [120, c["grid-major"]]]) {
-    const px = step * v.z;
-    if (px < 10) continue;
+    const px = step * z;
+    if (px < 10 || (step === 24 && z < FAR)) continue;
     ctx.strokeStyle = color;
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -808,155 +998,178 @@ function draw() {
     ctx.stroke();
   }
 
+  // Project once per frame; `inView` is the frustum test every pass below reuses.
+  const n = state.nodes.length, X = state.px, Y = state.py, vis = state.visible;
+  const M = 16;
+  for (let i = 0; i < n; i++) { X[i] = state.x[i] * z + v.x; Y[i] = state.y[i] * z + v.y; }
+  const inView = (i) => X[i] > -M && Y[i] > -M && X[i] < w + M && Y[i] < h + M;
   const hide = $("scope").value === "hide";
-  const toScreen = (i) => [state.x[i] * v.z + v.x, state.y[i] * v.z + v.y];
 
-  // Edges only around the selection: drawing all of them is noise at this scale.
-  if (state.selected >= 0) {
-    const s = state.selected;
-    const [sx, sy] = toScreen(s);
-    ctx.lineWidth = 1;
-    for (const [list, outgoing] of [[state.out[s], true], [state.inc[s], false]]) {
-      for (const [j, k] of list) {
-        const [jx, jy] = toScreen(j);
-        ctx.strokeStyle = k === "contains" ? c.seam : c.accent;
-        ctx.globalAlpha = k === "contains" ? 1 : 0.75;
-        ctx.beginPath();
-        ctx.moveTo(sx, sy);
-        ctx.lineTo(jx, jy);
-        ctx.stroke();
-        if (k !== "contains") arrow(outgoing ? sx : jx, outgoing ? sy : jy, outgoing ? jx : sx, outgoing ? jy : sy, c.accent);
-      }
-    }
-    ctx.globalAlpha = 1;
+  // All real links in one path. A segment is skipped when both ends lie past the same side
+  // of the viewport, so long links crossing the screen still show.
+  ctx.beginPath();
+  for (let e = 0; e < state.ea.length; e++) {
+    const a = state.ea[e], b = state.eb[e];
+    if (!vis[a] || !vis[b]) continue;
+    const ax = X[a], ay = Y[a], bx = X[b], by = Y[b];
+    if ((ax < 0 && bx < 0) || (ay < 0 && by < 0) || (ax > w && bx > w) || (ay > h && by > h)) continue;
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(bx, by);
   }
-
-  // Nodes: circles for functions, squares for types, rings for files.
-  const n = state.nodes.length;
-  for (let pass = 0; pass < 2; pass++) {
-    ctx.fillStyle = c.node;
-    ctx.strokeStyle = c.node;
-    ctx.globalAlpha = pass === 0 ? 0.14 : 0.85;
-    for (let i = 0; i < n; i++) {
-      const vis = state.visible[i] === 1;
-      if ((pass === 1) !== vis || (!vis && hide)) continue;
-      const [x, y] = toScreen(i);
-      if (x < -10 || y < -10 || x > w + 10 || y > h + 10) continue;
-      shape(i, x, y, nodeRadius(i, v.z));
-    }
-  }
+  ctx.strokeStyle = c.muted;
+  ctx.globalAlpha = z < FAR ? 0.12 : 0.22;
+  ctx.lineWidth = z < FAR ? 0.6 : 1;
+  ctx.stroke();
   ctx.globalAlpha = 1;
 
-  // The slice rides above everything in the reserved accent.
+  // The selection's links ride above, with arrowheads giving the direction.
+  if (state.selected >= 0) {
+    const s = state.selected;
+    const tree = new Path2D(), lines = new Path2D(), heads = new Path2D();
+    for (const [list, outgoing] of [[state.out[s], true], [state.inc[s], false]]) {
+      for (const [j, k] of list) {
+        const p = k === "contains" ? tree : lines;
+        p.moveTo(X[s], Y[s]);
+        p.lineTo(X[j], Y[j]);
+        if (k !== "contains") arrow(heads, outgoing ? X[s] : X[j], outgoing ? Y[s] : Y[j], outgoing ? X[j] : X[s], outgoing ? Y[j] : Y[s]);
+      }
+    }
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = c.seam;
+    ctx.stroke(tree);
+    ctx.strokeStyle = c.accent;
+    ctx.globalAlpha = 0.75;
+    ctx.stroke(lines);
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = c.accent;
+    ctx.fill(heads);
+  }
+
+  // Nodes in batches: one fill and one stroke per group instead of one per node.
+  // Circles for functions, squares for types, rings for files and modules.
+  const groups = { dim: [new Path2D(), new Path2D()], shown: [new Path2D(), new Path2D()] };
+  const halo = new Path2D(), ring = new Path2D();
+  for (let i = 0; i < n; i++) {
+    if ((!vis[i] && hide) || !inView(i)) continue;
+    const r = nodeRadius(i, z);
+    const [fill, stroke] = vis[i] ? groups.shown : groups.dim;
+    shape(fill, stroke, i, X[i], Y[i], r);
+    if (vis[i] && state.degree[i] >= state.hubMin) { halo.moveTo(X[i] + r * 2.4, Y[i]); halo.arc(X[i], Y[i], r * 2.4, 0, TAU); }
+    if (state.slice.has(i)) { ring.moveTo(X[i] + r + 3, Y[i]); ring.arc(X[i], Y[i], r + 3, 0, TAU); }
+  }
+  ctx.fillStyle = c.node;
+  ctx.globalAlpha = 0.08;
+  ctx.fill(halo);
+  ctx.strokeStyle = c.node;
+  ctx.lineWidth = 1;
+  for (const [name, alpha] of [["dim", 0.14], ["shown", 0.85]]) {
+    ctx.globalAlpha = alpha;
+    ctx.fill(groups[name][0]);
+    ctx.stroke(groups[name][1]);
+  }
+  ctx.globalAlpha = 1;
   ctx.strokeStyle = c.accent;
   ctx.lineWidth = 1.5;
-  for (const i of state.slice) {
-    const [x, y] = toScreen(i);
-    ctx.beginPath();
-    ctx.arc(x, y, nodeRadius(i, v.z) + 3, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-
-  // Island labels, set like sheet titles on a cleared plate. Largest islands
-  // come first, so a label that would collide with one already set is dropped.
-  ctx.font = "600 11px " + getComputedStyle(document.body).fontFamily;
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  const taken = [];
-  for (const p of state.islands) {
-    const meta = state.commLabel.get(p.comm);
-    if (!meta || p.r * v.z < 22) continue;
-    const full = `${meta.alias}  ${meta.label}`.toUpperCase();
-    const text = full.length > 40 ? full.slice(0, 39) + "..." : full;
-    const tw = ctx.measureText(text).width + 10;
-    const x = p.x * v.z + v.x, y = (p.y - p.r) * v.z + v.y - 9;
-    const box = [x - tw / 2, y - 8, tw, 16];
-    // Only labels that fit whole: a clipped sheet title reads as noise.
-    if (box[0] < 0 || box[0] + tw > w || box[1] < 0 || box[1] + 16 > h) continue;
-    if (taken.some((b) => b[0] < box[0] + box[2] && box[0] < b[0] + b[2] && b[1] < box[1] + box[3] && box[1] < b[1] + b[3])) continue;
-    taken.push(box);
-    ctx.fillStyle = c.ground;
-    ctx.fillRect(...box);
-    ctx.fillStyle = c.muted;
-    ctx.fillText(text, x, y);
-  }
-
-  // Names once there is room to read them.
-  if (v.z > 4.5) {
-    ctx.font = "11px " + getComputedStyle(document.body).fontFamily;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillStyle = c.line;
-    let budget = 400;
-    for (let i = 0; i < n && budget > 0; i++) {
-      if (!state.visible[i]) continue;
-      const [x, y] = toScreen(i);
-      if (x < 0 || y < 0 || x > w || y > h) continue;
-      ctx.fillText(state.nodes[i].name, x + nodeRadius(i, v.z) + 4, y);
-      budget--;
-    }
-  }
+  ctx.stroke(ring);
 
   for (const [i, color] of [[state.hover, c.line], [state.selected, c.accent]]) {
     if (i < 0) continue;
-    const [x, y] = toScreen(i);
+    const fill = new Path2D(), stroke = new Path2D();
+    shape(fill, stroke, i, X[i], Y[i], nodeRadius(i, z) + 1.5);
     ctx.fillStyle = color;
     ctx.strokeStyle = color;
-    shape(i, x, y, nodeRadius(i, v.z) + 1.5);
+    ctx.fill(fill);
+    ctx.stroke(stroke);
   }
+
+  // Labels never overlap: each one claims the cells of a coarse screen grid.
+  const CW = 16, CH = 14, cols = Math.ceil(w / CW) + 1;
+  const taken = new Uint8Array(cols * (Math.ceil(h / CH) + 1));
+  const claim = (x0, y0, bw, bh) => {
+    if (x0 < 0 || y0 < 0 || x0 + bw > w || y0 + bh > h) return false;
+    const c0 = Math.floor(x0 / CW), c1 = Math.floor((x0 + bw) / CW), r0 = Math.floor(y0 / CH), r1 = Math.floor((y0 + bh) / CH);
+    for (let ry = r0; ry <= r1; ry++) for (let cx = c0; cx <= c1; cx++) if (taken[ry * cols + cx]) return false;
+    for (let ry = r0; ry <= r1; ry++) for (let cx = c0; cx <= c1; cx++) taken[ry * cols + cx] = 1;
+    return true;
+  };
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  ctx.lineJoin = "round";
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = c.ground;
 
   // The selection and its direct links are always named, at any zoom.
   if (state.selected >= 0) {
-    ctx.font = "12px " + getComputedStyle(document.body).fontFamily;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.lineJoin = "round";
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = c.ground;
+    ctx.font = "12px " + state.font;
     const named = [...new Set(neighbours(state.selected))].slice(0, 40);
-    for (const [i, color] of [...named.map((j) => [j, c.line]), [state.selected, c.accent]]) {
-      const [x, y] = toScreen(i);
-      if (x < 0 || y < 0 || x > w || y > h) continue;
+    for (const [i, color] of [[state.selected, c.accent], ...named.map((j) => [j, c.line])]) {
+      if (!inView(i)) continue;
       const name = state.nodes[i].name;
-      const gap = nodeRadius(i, v.z) + 5;
-      const right = x + gap + ctx.measureText(name).width <= w - 4;
-      ctx.textAlign = right ? "left" : "right";
-      const tx = right ? x + gap : x - gap;
-      ctx.strokeText(name, tx, y);
+      const gap = nodeRadius(i, z) + 5, tw = ctx.measureText(name).width;
+      const tx = X[i] + gap + tw <= w - 4 ? X[i] + gap : X[i] - gap - tw;
+      claim(tx, Y[i] - 7, tw, 14);
+      ctx.strokeText(name, tx, Y[i]);
       ctx.fillStyle = color;
-      ctx.fillText(name, tx, y);
+      ctx.fillText(name, tx, Y[i]);
+    }
+  }
+
+  if (z < FAR) {
+    // Far: community names only, largest first.
+    ctx.font = "600 11px " + state.font;
+    ctx.textAlign = "center";
+    for (const p of state.islands) {
+      const meta = state.commLabel.get(p.comm);
+      if (!meta || p.r * z < 22) continue;
+      const full = `${meta.alias}  ${meta.label}`.toUpperCase();
+      const text = full.length > 40 ? full.slice(0, 39) + "..." : full;
+      const tw = ctx.measureText(text).width + 10;
+      const x = p.x * z + v.x, y = (p.y - p.r) * z + v.y;
+      if (!claim(x - tw / 2, y - 8, tw, 16)) continue;
+      ctx.fillStyle = c.ground;
+      ctx.fillRect(x - tw / 2, y - 8, tw, 16);
+      ctx.fillStyle = c.muted;
+      ctx.fillText(text, x, y);
+    }
+  } else {
+    // Middle: hubs and the active slice. Near: every symbol on screen, hubs first.
+    ctx.font = LABEL_FONT + state.font;
+    ctx.fillStyle = c.line;
+    const label = (i) => {
+      if (!vis[i] || !inView(i)) return;
+      if (state.lw[i] < 0) state.lw[i] = ctx.measureText(state.nodes[i].name).width;
+      const tx = X[i] + nodeRadius(i, z) + 4;
+      if (!claim(tx, Y[i] - 6, state.lw[i], 12)) return;
+      ctx.strokeText(state.nodes[i].name, tx, Y[i]);
+      ctx.fillText(state.nodes[i].name, tx, Y[i]);
+    };
+    for (const i of state.slice) label(i);
+    for (const i of state.byDegree) {
+      if (z < NEAR && state.degree[i] < state.hubMin) break;
+      label(i);
     }
   }
 }
 
-function shape(i, x, y, r) {
+function shape(fill, stroke, i, x, y, r) {
   const kind = state.nodes[i].kind;
-  if (TYPE_KINDS.has(kind)) {
-    ctx.fillRect(x - r, y - r, r * 2, r * 2);
-  } else if (kind === "file" || kind === "mod") {
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.stroke();
-  } else {
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fill();
+  // Below two pixels every shape reads as a dot, and a square is the cheapest dot.
+  if (r < 2 || TYPE_KINDS.has(kind)) fill.rect(x - r, y - r, r * 2, r * 2);
+  else {
+    const p = kind === "file" || kind === "mod" ? stroke : fill;
+    p.moveTo(x + r, y);
+    p.arc(x, y, r, 0, TAU);
   }
 }
 
-function arrow(x1, y1, x2, y2, color) {
+function arrow(path, x1, y1, x2, y2) {
+  if (Math.hypot(x2 - x1, y2 - y1) < 14) return;
   const a = Math.atan2(y2 - y1, x2 - x1);
-  const len = Math.hypot(x2 - x1, y2 - y1);
-  if (len < 14) return;
   const tx = x2 - Math.cos(a) * 7, ty = y2 - Math.sin(a) * 7;
-  ctx.fillStyle = color;
-  ctx.beginPath();
-  ctx.moveTo(tx, ty);
-  ctx.lineTo(tx - Math.cos(a - 0.4) * 7, ty - Math.sin(a - 0.4) * 7);
-  ctx.lineTo(tx - Math.cos(a + 0.4) * 7, ty - Math.sin(a + 0.4) * 7);
-  ctx.closePath();
-  ctx.fill();
+  path.moveTo(tx, ty);
+  path.lineTo(tx - Math.cos(a - 0.4) * 7, ty - Math.sin(a - 0.4) * 7);
+  path.lineTo(tx - Math.cos(a + 0.4) * 7, ty - Math.sin(a + 0.4) * 7);
+  path.closePath();
 }
 
 function pick(px, py) {
@@ -987,13 +1200,13 @@ canvas.addEventListener("pointermove", (e) => {
   if (drag) {
     const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
     if (Math.abs(dx) + Math.abs(dy) > 4) { drag.moved = true; canvas.classList.add("dragging"); }
-    if (drag.moved) { state.view.x = drag.vx + dx; state.view.y = drag.vy + dy; state.dirty = true; }
+    if (drag.moved) setTarget(drag.vx + dx, drag.vy + dy, state.view.z, true);
     return;
   }
   const i = pick(e.clientX - r.left, e.clientY - r.top);
   if (i !== state.hover) {
     state.hover = i;
-    state.dirty = true;
+    redraw();
     const tip = $("tip");
     if (i >= 0) {
       const node = state.nodes[i];
@@ -1012,22 +1225,23 @@ canvas.addEventListener("pointerup", (e) => {
   drag = null;
   canvas.classList.remove("dragging");
 });
-canvas.addEventListener("pointerleave", () => { state.hover = -1; $("tip").style.display = "none"; state.dirty = true; });
+canvas.addEventListener("pointerleave", () => { state.hover = -1; $("tip").style.display = "none"; redraw(); });
+// The wheel only moves the target and asks for a frame; frames ease toward it.
+// Successive notches compound on the target, and the point under the pointer stays put.
 canvas.addEventListener("wheel", (e) => {
   e.preventDefault();
   const r = canvas.getBoundingClientRect();
   const px = e.clientX - r.left, py = e.clientY - r.top;
-  const v = state.view;
-  const z = Math.min(60, Math.max(0.02, v.z * Math.exp(-e.deltaY * 0.0015)));
-  v.x = px - ((px - v.x) / v.z) * z;
-  v.y = py - ((py - v.y) / v.z) * z;
-  v.z = z;
-  state.dirty = true;
+  const t = state.target;
+  const z = Math.min(60, Math.max(0.02, t.z * Math.exp(-e.deltaY * 0.0015)));
+  const wx = (px - t.x) / t.z, wy = (py - t.y) / t.z;
+  state.target = { x: px - wx * z, y: py - wy * z, z };
+  state.anchor = { px, py, wx, wy };
+  redraw();
 }, { passive: false });
 
 // On a phone the roster would push the drawing below the fold.
 if (matchMedia("(max-width: 720px)").matches) $("hubs-box").open = false;
-requestAnimationFrame(draw);
 load();
 </script>
 </body>
