@@ -14,6 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::{Client, Response, StatusCode, Url};
+use rustiphy_core::workspace::FILE_NAME;
 use rustiphy_server::Server;
 use rustiphy_server::config::{
     BillingConfig, BillingMode, Config, DomainRule, OidcConfig, Products, Secret, Secrets,
@@ -686,6 +687,70 @@ async fn repositories_stay_under_the_size_limit() {
     let state = ended(10).await;
     assert_eq!(state["status"], "ok", "{state}");
     assert!(clone.join("src/late.rs").exists());
+    t.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_index_keeps_the_previous_commit_in_service() {
+    let t = Test::start(|_| {}).await;
+    let api = Origin::new(t.dir.path(), "api", API);
+    let op = t.sign_in(OPERATOR).await;
+    t.org(&op, "acme", "pro", &[("api", &api)]).await;
+    let key = t.key(&op, "acme", &[("read", "on")]).await;
+    t.synced(&key, 1).await;
+    let sync = [("workspace", "main"), ("repo", "api")];
+    let clone = t.config.data_dir.join("orgs/acme/main/api");
+    let ws_dir = t.config.data_dir.join("orgs/acme/main");
+    let before = t.status(&key).await["workspaces"][0]["repos"][0]["sync"]["commit"].clone();
+
+    // apply_fee is at lines 5-7 of the served commit.
+    let (refused, found) = t
+        .tool(&key, "get_symbol_source", json!({"symbol": "apply_fee"}))
+        .await;
+    assert!(!refused, "{found}");
+    assert!(found.contains("api:src/lib.rs:5-7"), "{found}");
+    assert!(found.contains("amount + 7"), "{found}");
+
+    // The next commit moves apply_fee down two lines, and the index cannot be
+    // written: a directory where the workspace file goes makes the write fail.
+    let moved = format!("// moved\n// twice\n{}", API[0].1);
+    api.push(&[("src/lib.rs", &moved)]);
+    std::fs::remove_file(ws_dir.join(FILE_NAME)).unwrap();
+    std::fs::create_dir(ws_dir.join(FILE_NAME)).unwrap();
+    t.act(&op, "acme", "sync", &sync).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let state = loop {
+        let status = t.status(&key).await;
+        let state = status["workspaces"][0]["repos"][0]["sync"].clone();
+        if state["runs"] == 2_u64 && state["status"] == "failed" {
+            break state;
+        }
+        assert!(Instant::now() < deadline, "{status}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(state["commit"], before, "{state}");
+    assert!(state["detail"].as_str().is_some_and(|d| !d.is_empty()), "{state}");
+
+    // The files are back at the served commit, and so is the answer.
+    let source = std::fs::read_to_string(clone.join("src/lib.rs")).unwrap();
+    assert_eq!(source, API[0].1);
+    let (refused, found) = t
+        .tool(&key, "get_symbol_source", json!({"symbol": "apply_fee"}))
+        .await;
+    assert!(!refused, "{found}");
+    assert!(found.contains("api:src/lib.rs:5-7"), "{found}");
+    assert!(found.contains("amount + 7"), "{found}");
+
+    // Once the index can be written, the next sync serves the new commit.
+    std::fs::remove_dir(ws_dir.join(FILE_NAME)).unwrap();
+    t.act(&op, "acme", "sync", &sync).await;
+    t.synced(&key, 3).await;
+    assert_ne!(t.status(&key).await["workspaces"][0]["repos"][0]["sync"]["commit"], before);
+    let (refused, found) = t
+        .tool(&key, "get_symbol_source", json!({"symbol": "apply_fee"}))
+        .await;
+    assert!(!refused, "{found}");
+    assert!(found.contains("api:src/lib.rs:7-9"), "{found}");
     t.stop().await;
 }
 

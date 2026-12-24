@@ -164,17 +164,28 @@ async fn run(app: &App, key: &RepoKey) -> Result<String, String> {
     // shortcut: a source read during these seconds can mix new lines with old
     // positions, give each commit its own folder if that ever matters.
     let _guard = app.views.exclusive(&key.org, &key.workspace).await;
+    let previous = git::head(&app.config, &dir).await;
     git::checkout(&app.config, &dir).await?;
-    app.store
-        .set_sync(key, |s| s.commit = Some(commit.clone()))
-        .map_err(shown)?;
     let org = app.store.org(&key.org).map_err(shown)?;
     let runs = org.repo(key).map_err(shown)?.sync.runs + 1;
     let compact = runs % app.config.compact_every == 0;
-    app.views
-        .rebuild_locked(&org, &key.workspace, compact)
-        .await
-        .map_err(shown)?;
+    // The commit is recorded only once the index describes it. Until then a
+    // failure puts the files back, so the tree, the commit and the view agree.
+    let rebuilt = app
+        .views
+        .rebuild_locked(&org, &key.workspace, compact, Some(key.repo.as_str()))
+        .await;
+    if let Err(e) = rebuilt {
+        git::revert(&app.config, &dir, previous).await;
+        return Err(shown(e));
+    }
+    if let Err(e) = app.store.set_sync(key, |s| s.commit = Some(commit.clone())) {
+        // The new index is already in service: drop it, so the next query
+        // indexes the reverted files instead of the commit that failed.
+        app.views.forget(&key.org, &key.workspace);
+        git::revert(&app.config, &dir, previous).await;
+        return Err(shown(e));
+    }
     Ok(commit)
 }
 
