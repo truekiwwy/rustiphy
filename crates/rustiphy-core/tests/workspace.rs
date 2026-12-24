@@ -232,7 +232,7 @@ fn ids_never_collide_and_local_indexes_stay_as_they_were() {
 
     let root = dir.path().join("one");
     let store = GraphStore::open_or_create(&GraphStore::default_path(&root)).unwrap();
-    assert_eq!(store.meta("schema_version").unwrap().as_deref(), Some("9"));
+    assert_eq!(store.meta("schema_version").unwrap().as_deref(), Some("10"));
     assert!(store.matches_disk(&root).unwrap().is_some());
     let stored = store.load_graph().unwrap().unwrap();
     assert_eq!(

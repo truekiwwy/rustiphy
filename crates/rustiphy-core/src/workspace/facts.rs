@@ -7,7 +7,7 @@ use super::{http, manifest, schema};
 use crate::lang::Lang;
 
 /// Bump when extraction changes; cached facts are then dropped.
-pub(super) const VERSION: &str = "1";
+pub(super) const VERSION: &str = "2";
 
 /// Stands for a runtime value inside a URL literal.
 pub(super) const DYNAMIC: char = '\0';
@@ -153,4 +153,47 @@ pub(super) fn is_side_file(name: &str) -> bool {
                 name,
                 "package-lock.json" | "pnpm-lock.yaml" | "tsconfig.json"
             )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::MAX_PATH_BYTES;
+
+    fn paths(f: &Facts) -> Vec<&str> {
+        f.routes.iter().map(|r| r.path.as_str()).collect()
+    }
+
+    #[test]
+    fn what_each_route_would_repeat_is_bounded() {
+        let long = "n".repeat(MAX_PATH_BYTES + 1);
+        let rust = format!(
+            "use axum::Router;\n\
+             fn {long}() -> Router {{ Router::new().route(\"/a\", get(h)) }}\n\
+             fn ok() -> Router {{ Router::new().route(\"/b\", get(h)) }}\n"
+        );
+        assert_eq!(paths(&of_source("a.rs", Lang::RUST, &rust)), ["/b"]);
+
+        let half = "n".repeat(MAX_PATH_BYTES / 2);
+        let js = format!(
+            "const app = express();\nconst a = \"/{half}\";\nconst b = a + a;\n\
+             app.get(b, h);\napp.get(\"/{long}\", h);\napp.get(\"/ok\", h);\n"
+        );
+        let lang = Lang::from_path("a.js".as_ref()).unwrap();
+        assert_eq!(paths(&of_source("a.js", lang, &js)), ["/ok"]);
+
+        let yaml = format!("openapi: 3.0.0\nservers:\n  - url: /{long}\n");
+        assert!(schema::openapi(&yaml).unwrap().bases.is_empty());
+
+        let graphql = format!("type Query {{ a: Int b: {long} }}");
+        let mut facts = Facts::default();
+        schema::graphql_document(&graphql, 1, &mut facts);
+        assert_eq!(facts.graphql_fields.len(), 2);
+        assert!(
+            facts
+                .graphql_fields
+                .iter()
+                .all(|f| f.signature.len() < MAX_PATH_BYTES)
+        );
+    }
 }

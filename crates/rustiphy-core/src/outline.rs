@@ -5,9 +5,9 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use crate::extract::{FileFacts, RawRef, RefSource, hash, join, module_name, signature};
+use crate::extract::{FileFacts, RawRef, RefSource, bounded_join, hash, module_name, signature};
 use crate::lang::{Engine, Lang};
-use crate::model::{EdgeKind, Node, NodeKind};
+use crate::model::{EdgeKind, MAX_NAME_BYTES, Node, NodeKind};
 
 /// Prefix of [`RawRef::module`] for an import that names a file:
 /// `file:/src/a.h` is exactly that file, `file:util/a.h` a file next to the
@@ -17,8 +17,6 @@ pub(crate) const FILE: &str = "file:";
 pub(crate) const PACKAGE: &str = "pkg:";
 /// A symbol of the package made by the importing file's own directory.
 pub(crate) const SAME_DIR: &str = "dir:";
-
-const MAX_NAME_BYTES: usize = 200;
 
 /// A definition found in a file.
 #[derive(Debug)]
@@ -125,7 +123,10 @@ impl Item {
 
 impl Tree {
     pub(crate) fn of(defs: Vec<RawDef>, scopes: Vec<(String, Range<usize>)>) -> Self {
-        let scopes = scopes.into_iter().map(|(name, range)| Item {
+        let scopes = scopes
+            .into_iter()
+            .filter(|(name, _)| name.len() <= MAX_NAME_BYTES);
+        let scopes = scopes.map(|(name, range)| Item {
             def: RawDef {
                 kind: NodeKind::Module,
                 name,
@@ -220,11 +221,27 @@ pub(crate) fn assemble(
 ) -> FileFacts {
     let lines = Lines::of(src);
     let mut nodes = vec![file_node(path, src)];
+    let mut qualified: Vec<String> = Vec::with_capacity(tree.items.len());
+    let mut fits: Vec<bool> = Vec::with_capacity(tree.items.len());
+    for item in &tree.items {
+        let d = &item.def;
+        let outer = item.parent.map_or("", |p| qualified[p].as_str());
+        let prefix = match &d.owner {
+            // `Service.named` inside `class Service` already sits in its owner.
+            Some(owner) if outer.rsplit(sep).next() == Some(owner) => Some(outer.to_owned()),
+            Some(owner) => bounded_join(outer, sep, owner),
+            None => Some(outer.to_owned()),
+        };
+        let name = prefix.and_then(|p| bounded_join(&p, sep, &d.name));
+        fits.push(name.is_some());
+        // Too long to be a symbol: what it holds keeps the enclosing name.
+        qualified.push(name.unwrap_or_else(|| outer.to_owned()));
+    }
     // Function-local constants are details.
     let kept: Vec<bool> = (0..tree.items.len())
         .map(|i| {
             let item = &tree.items[i];
-            !item.scope && !(item.def.kind == NodeKind::Const && tree.in_function(i))
+            !item.scope && fits[i] && !(item.def.kind == NodeKind::Const && tree.in_function(i))
         })
         .collect();
     let mut node_of: Vec<Option<usize>> = Vec::with_capacity(kept.len());
@@ -239,22 +256,13 @@ pub(crate) fn assemble(
             types.entry(&item.def.name).or_insert(node);
         }
     }
-    let mut qualified: Vec<String> = Vec::with_capacity(kept.len());
     let mut holder: Vec<usize> = Vec::with_capacity(kept.len());
     let mut contains = Vec::new();
     let mut seen: HashMap<String, u32> = HashMap::new();
     for (i, item) in tree.items.iter().enumerate() {
         let d = &item.def;
-        let (outer, prefix) = item
-            .parent
-            .map_or((0, ""), |p| (holder[p], qualified[p].as_str()));
-        let prefix = match &d.owner {
-            // `Service.named` inside `class Service` already sits in its owner.
-            Some(owner) if prefix.rsplit(sep).next() == Some(owner) => prefix.to_owned(),
-            Some(owner) => join(prefix, sep, owner),
-            None => prefix.to_owned(),
-        };
-        let name = join(&prefix, sep, &d.name);
+        let outer = item.parent.map_or(0, |p| holder[p]);
+        let name = &qualified[i];
         let parent = d
             .owner
             .as_deref()
@@ -269,7 +277,6 @@ pub(crate) fn assemble(
                     .filter(|_| item.scope)
                     .unwrap_or(outer),
             );
-            qualified.push(name);
             continue;
         };
         let mut id = format!("{path}#{name}");
@@ -294,7 +301,6 @@ pub(crate) fn assemble(
         });
         contains.push((parent, node));
         holder.push(node);
-        qualified.push(name);
     }
     let mut unique = HashSet::new();
     let refs = refs

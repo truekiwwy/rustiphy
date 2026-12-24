@@ -22,7 +22,7 @@ use std::ops::Range;
 use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
 
 use crate::languages::Grammar;
-use crate::model::{EdgeKind, NodeKind};
+use crate::model::{EdgeKind, MAX_PATH_BYTES, NodeKind};
 use crate::outline::{
     FILE, PACKAGE, Parsed, RawDef, RefAt, SAME_DIR, Tree, file_import, file_module,
 };
@@ -281,6 +281,10 @@ pub(crate) fn analyze(g: &Grammar, q: &QuerySpec, path: &str, src: &str) -> Opti
             owners.extend(before.iter().map(|n| unquote(n)));
             owners.extend(owner);
             owners.extend(path_owner.map(|o| o.trim_start_matches(['.', ':'])));
+            // A container named in every member it holds would be copied into each.
+            if owners.iter().map(|o| o.len()).sum::<usize>() > MAX_PATH_BYTES {
+                owners.clear();
+            }
             let key = (range.start, range.end);
             let item = RawDef {
                 kind,
@@ -647,7 +651,11 @@ fn imports(
     bound: &mut HashMap<String, Bound>,
 ) {
     let mut file = |spec: &str, alias: Option<&str>| {
-        if spec.is_empty() || spec.contains("://") || spec.contains(char::is_whitespace) {
+        if spec.is_empty()
+            || spec.len() > MAX_PATH_BYTES
+            || spec.contains("://")
+            || spec.contains(char::is_whitespace)
+        {
             return;
         }
         refs.push(file_import(path, spec, at));
@@ -699,6 +707,9 @@ fn imports(
         }
         ImportStyle::Go => {
             let import = unquote(text);
+            if import.len() > MAX_PATH_BYTES {
+                return;
+            }
             let last = import.rsplit('/').next().unwrap_or(import);
             // `example.com/app/v2` is the package `app`.
             let versioned = last.len() > 1
@@ -732,7 +743,10 @@ fn imports(
                 let Some((target, before)) = parts.split_last() else {
                     continue;
                 };
-                if matches!(target.as_str(), "*" | "_") {
+                // A call through the local name copies all of this.
+                if matches!(target.as_str(), "*" | "_")
+                    || parts.iter().map(String::len).sum::<usize>() > MAX_PATH_BYTES
+                {
                     continue;
                 }
                 let local = local.unwrap_or_else(|| target.clone());
@@ -846,6 +860,8 @@ fn statement(text: &str) -> Vec<(Vec<String>, Option<String>)> {
         (parts, alias)
     };
     match rest.split_once('{') {
+        // Each name of a group holds a copy of what precedes it.
+        Some((prefix, _)) if prefix.len() > MAX_PATH_BYTES => Vec::new(),
         Some((prefix, group)) => {
             let prefix = segments(prefix);
             let group = group.split('}').next().unwrap_or("");

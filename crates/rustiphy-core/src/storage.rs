@@ -27,7 +27,7 @@ use crate::model::{Node, NodeKind};
 use crate::scan::{Skipped, Stamp};
 
 /// Bump when a record layout or the resolution rules change; older indexes are then rebuilt.
-pub const SCHEMA_VERSION: &str = "9";
+pub const SCHEMA_VERSION: &str = "10";
 
 pub(crate) const META: TableDefinition<&str, &str> = TableDefinition::new("meta");
 const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("files");

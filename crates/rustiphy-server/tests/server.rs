@@ -1375,6 +1375,27 @@ async fn checkouts_fail_without_details() {
     }
 }
 
+/// `html` with each `12 s ago` as `N ago`: the clock moves between two renders.
+fn without_ages(html: &str) -> String {
+    let mut out = String::new();
+    let mut parts = html.split(" ago");
+    let mut part = parts.next().unwrap_or_default();
+    for next in parts {
+        let age = [" s", " min", " h", " d"].iter().find_map(|unit| {
+            let number = part.strip_suffix(unit)?;
+            let kept = number.trim_end_matches(|c: char| c.is_ascii_digit());
+            (kept.len() < number.len()).then_some(kept)
+        });
+        match age {
+            Some(kept) => out.extend([kept, "N"]),
+            None => out.push_str(part),
+        }
+        out.push_str(" ago");
+        part = next;
+    }
+    out + part
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn checkout_pages_are_static_and_change_nothing() {
     let t = Test::start(|c| c.billing = Some(polar_config(BILLING))).await;
@@ -1420,7 +1441,8 @@ async fn checkout_pages_are_static_and_change_nothing() {
     assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
 
     // Plan, quotas and audit log are as they were.
-    assert_eq!(t.html(&op, "acme").await, before);
+    let after = t.html(&op, "acme").await;
+    assert_eq!(without_ages(&after), without_ages(&before));
     t.stop().await;
 }
 
@@ -1633,6 +1655,18 @@ async fn sizes_and_rates_are_limited_but_probes_are_not() {
     for probe in ["/healthz", "/readyz"] {
         let r = t.http.get(format!("{}{probe}", t.base)).send().await;
         assert_eq!(r.unwrap().status(), StatusCode::OK);
+    }
+    t.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_server_has_closed_its_store() {
+    let mut t = Test::start(|_| {}).await;
+    for _ in 0..50 {
+        // Leaves a connection open, which the stop has to end.
+        let r = t.http.get(format!("{}/healthz", t.base)).send().await;
+        assert_eq!(r.unwrap().status(), StatusCode::OK);
+        t.restart().await;
     }
     t.stop().await;
 }

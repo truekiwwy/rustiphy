@@ -33,7 +33,8 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio::time::{Instant, timeout_at};
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 
 use config::Config;
@@ -70,6 +71,8 @@ struct App {
     usage: Mutex<HashMap<String, Usage>>,
     tasks: TaskTracker,
     stop: CancellationToken,
+    /// Dropped last, so that whoever waits for it finds the store closed.
+    _closed: DropGuard,
 }
 
 impl App {
@@ -104,6 +107,7 @@ pub struct Server {
     pub addr: SocketAddr,
     app: Arc<App>,
     serving: JoinHandle<std::io::Result<()>>,
+    closed: CancellationToken,
 }
 
 impl Server {
@@ -118,6 +122,7 @@ impl Server {
             None => None,
         };
         let billing = config.billing.as_ref().map(billing::provider).transpose()?;
+        let closed = CancellationToken::new();
         let app = Arc::new(App {
             store,
             views: views::Views::new(&config),
@@ -131,6 +136,7 @@ impl Server {
             usage: Mutex::default(),
             tasks: TaskTracker::new(),
             stop: CancellationToken::new(),
+            _closed: closed.clone().drop_guard(),
             config,
         });
         let listener = TcpListener::bind((app.config.host, app.config.port))
@@ -165,20 +171,38 @@ impl Server {
                 "billing_mode": app.config.billing.as_ref().map(|b| b.mode),
             }),
         );
-        Ok(Self { addr, app, serving })
+        Ok(Self {
+            addr,
+            app,
+            serving,
+            closed,
+        })
     }
 
     /// Stops accepting, lets what is under way end, and saves the counters.
     pub async fn stop(self) {
-        self.app.stop.cancel();
-        self.app.tasks.close();
-        let ended = tokio::time::timeout(DRAIN, async {
-            let _ = self.serving.await;
-            self.app.tasks.wait().await;
+        let Self {
+            app,
+            serving,
+            closed,
+            ..
+        } = self;
+        app.stop.cancel();
+        app.tasks.close();
+        let deadline = Instant::now() + DRAIN;
+        let ended = timeout_at(deadline, async {
+            let _ = serving.await;
+            app.tasks.wait().await;
         })
         .await;
-        self.app.flush_usage();
-        log("stop", json!({ "drained": ended.is_ok() }));
+        app.flush_usage();
+        // Connection tasks outlive `serving` for a moment and still hold the store.
+        drop(app);
+        let released = timeout_at(deadline, closed.cancelled()).await;
+        log(
+            "stop",
+            json!({ "drained": ended.is_ok() && released.is_ok() }),
+        );
     }
 }
 

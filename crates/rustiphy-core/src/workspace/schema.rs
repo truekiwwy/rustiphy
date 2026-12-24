@@ -6,6 +6,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::facts::{Facts, Field, Name, ProtoFile};
+use crate::extract::signature;
+use crate::model::MAX_PATH_BYTES;
 
 const METHODS: &[&str] = &[
     "get", "post", "put", "patch", "delete", "head", "options", "trace",
@@ -158,6 +160,8 @@ pub(super) fn openapi(src: &str) -> Option<OpenApi> {
         }
     }
     doc.bases = servers.unwrap_or_else(|| vec![String::new()]);
+    // A base is copied in front of every operation.
+    doc.bases.retain(|b| b.len() <= MAX_PATH_BYTES);
     doc.bases.sort();
     doc.bases.dedup();
     Some(doc)
@@ -445,12 +449,7 @@ fn field(src: &str, byte: usize, owner: &str, name: &str, at: &dyn Fn(usize) -> 
         owner: owner.to_owned(),
         name: name.to_owned(),
         line: at(byte),
-        signature: src[byte..]
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
+        signature: signature(src[byte..].lines().next().unwrap_or_default()),
     }
 }
 

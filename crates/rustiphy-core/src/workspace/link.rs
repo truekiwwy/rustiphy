@@ -10,7 +10,7 @@ use super::{Repo, global_id, global_path};
 use crate::graph::CodeGraph;
 use crate::imports::{DEFAULT, STAR, is_module, strip_index};
 use crate::lang::Lang;
-use crate::model::{EdgeKind, Node, NodeKind};
+use crate::model::{EdgeKind, MAX_PATH_BYTES, Node, NodeKind};
 use crate::outline::{PACKAGE, file_node, join_path};
 
 /// A node the local indexes do not hold: a route, an operation, a manifest.
@@ -1203,10 +1203,12 @@ impl<'r> Mounts<'r> {
                 continue;
             };
             let below = join(prefix, own);
+            // Nested mounts add up, and each route repeats the whole prefix.
             out.extend(
                 self.resolve(p.router, seen, steps)
                     .iter()
-                    .map(|above| join(above, &below)),
+                    .map(|above| join(above, &below))
+                    .filter(|path| path.len() <= MAX_PATH_BYTES),
             );
         }
         seen.pop();

@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+/// Longest name kept from a source file. A name is copied into the id and the
+/// qualified name of all it holds and into the references that go through it,
+/// so an unbounded one multiplies the size of the index. What passes these
+/// limits is left out rather than cut: a truncated name could collide.
+pub(crate) const MAX_NAME_BYTES: usize = 200;
+/// The same for qualified names, module paths and URL paths.
+pub(crate) const MAX_PATH_BYTES: usize = 512;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NodeKind {

@@ -10,7 +10,7 @@ use tree_sitter::Node as Ts;
 use crate::extract::{RawRef, RefSource, Scope, field, named_children, receiver, text};
 use crate::jsconfig::{JsAliases, strip_js_ext};
 use crate::lang::Lang;
-use crate::model::{EdgeKind, Node};
+use crate::model::{EdgeKind, MAX_NAME_BYTES, MAX_PATH_BYTES, Node};
 
 /// Target or exposed name of a wildcard, and of a JavaScript default export.
 pub(crate) const STAR: &str = "*";
@@ -82,7 +82,12 @@ pub(crate) struct Bindings(HashMap<String, Option<Import>>);
 
 impl Bindings {
     pub(crate) fn add(&mut self, import: Import) {
-        let Some(local) = import.local.clone() else {
+        // The target is copied into every reference through the local name.
+        let Some(local) = import
+            .local
+            .clone()
+            .filter(|_| import.target.len() <= MAX_NAME_BYTES)
+        else {
             return;
         };
         match self.0.entry(local) {
@@ -204,14 +209,16 @@ fn relative_module<'a>(path: &str, segments: impl Iterator<Item = &'a str>) -> O
 /// without config, `@/x` and `~/x` are the usual root aliases.
 pub(crate) fn js_module(path: &str, spec: &str, aliases: Option<&JsAliases>) -> Option<String> {
     let spec = strip_js_ext(spec);
-    if spec.starts_with('.') {
-        return relative_module(path, spec.split('/'));
-    }
-    if let Some(module) = aliases.and_then(|a| a.resolve(spec)) {
-        return Some(module);
-    }
-    let bare = spec.trim_start_matches(['@', '~', '#', '/']);
-    (!bare.is_empty()).then(|| strip_index(bare).to_owned())
+    let module = if spec.starts_with('.') {
+        relative_module(path, spec.split('/'))
+    } else if let Some(module) = aliases.and_then(|a| a.resolve(spec)) {
+        Some(module)
+    } else {
+        let bare = spec.trim_start_matches(['@', '~', '#', '/']);
+        (!bare.is_empty()).then(|| strip_index(bare).to_owned())
+    };
+    // Every name imported from a module holds a copy of its path.
+    module.filter(|m| m.len() <= MAX_PATH_BYTES)
 }
 
 pub(crate) fn rust(n: Ts, src: &str, scope: &Scope) -> Option<Imports> {
@@ -310,10 +317,12 @@ pub(crate) fn python(n: Ts, src: &str, path: &str, top_level: bool) -> Option<Im
             .filter_map(|c| {
                 let segs = py_segments(c, src);
                 let (last, rest) = segs.split_last()?;
+                // Every call through the name holds a copy of the module.
+                let module = Some(segs.join("/")).filter(|m| m.len() <= MAX_PATH_BYTES)?;
                 Some(Import {
                     target: (*last).to_owned(),
                     hint: rest.last().map(|s| (*s).to_owned()),
-                    module: Some(segs.join("/")),
+                    module: Some(module),
                     local: alias(c).or_else(|| Some((*last).to_owned())),
                     namespace: true,
                 })
@@ -327,6 +336,10 @@ pub(crate) fn python(n: Ts, src: &str, path: &str, top_level: bool) -> Option<Im
 
     let from = field(n, "module_name")?;
     let segs = py_segments(from, src);
+    // Every imported name holds a copy of the module.
+    if segs.iter().map(|s| s.len() + 1).sum::<usize>() > MAX_PATH_BYTES {
+        return None;
+    }
     let dots = named_children(from)
         .iter()
         .find(|c| c.kind() == "import_prefix")

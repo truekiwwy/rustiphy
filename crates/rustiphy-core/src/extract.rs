@@ -9,7 +9,7 @@ use tree_sitter::Node as Ts;
 use crate::imports::{self, Bindings, Export, Imports};
 use crate::jsconfig::JsAliases;
 use crate::lang::{Engine, Lang, LanguageRegistry};
-use crate::model::{EdgeKind, Node, NodeKind};
+use crate::model::{EdgeKind, MAX_NAME_BYTES, MAX_PATH_BYTES, Node, NodeKind};
 use crate::outline::{self, Outline, Parsed, Tree};
 use crate::scan::Stamp;
 use crate::values::{Frame, Values, is_constant_name};
@@ -226,7 +226,9 @@ pub(crate) fn extract_with(
                 name,
                 body_start,
                 heritage,
-            }) => {
+            }) if name.len() <= MAX_NAME_BYTES
+                && bounded_join(&scopes[s].prefix, sep, &name).is_some() =>
+            {
                 let parent = &scopes[s];
                 let kind = if kind == NodeKind::Function && parent.in_type {
                     NodeKind::Method
@@ -277,7 +279,12 @@ pub(crate) fn extract_with(
                 });
                 inner = scopes.len() - 1;
             }
-            Some(Item::Impl { ty, tr }) => {
+            // Too long to name what it holds, which then stays with the enclosing scope.
+            Some(Item::Def { .. }) => {}
+            Some(Item::Impl { ty, tr })
+                if ty.len() <= MAX_NAME_BYTES
+                    && bounded_join(&scopes[s].prefix, sep, &ty).is_some() =>
+            {
                 let parent = &scopes[s];
                 let local = facts
                     .nodes
@@ -301,6 +308,7 @@ pub(crate) fn extract_with(
                 });
                 inner = scopes.len() - 1;
             }
+            Some(Item::Impl { .. }) => {}
             Some(Item::Call(t)) => facts
                 .refs
                 .push(t.into_ref(RefSource::Local(scopes[s].node), EdgeKind::Calls)),
@@ -371,6 +379,11 @@ pub(crate) fn join(prefix: &str, sep: &str, name: &str) -> String {
     } else {
         format!("{prefix}{sep}{name}")
     }
+}
+
+/// [`join`], unless the result passes [`MAX_PATH_BYTES`].
+pub(crate) fn bounded_join(prefix: &str, sep: &str, name: &str) -> Option<String> {
+    (prefix.len() + sep.len() + name.len() <= MAX_PATH_BYTES).then(|| join(prefix, sep, name))
 }
 
 /// Collapses whitespace and drops the trailing body opener.
@@ -510,8 +523,13 @@ pub(crate) fn receiver(n: Ts, src: &str, scope: &Scope) -> Option<String> {
     match text(last, src) {
         "self" | "Self" | "this" | "cls" => scope.owner.clone(),
         "crate" | "super" => None,
-        s => Some(s.to_owned()),
+        s => short(s),
     }
+}
+
+/// `name` when it is short enough to be copied around.
+fn short(name: &str) -> Option<String> {
+    (name.len() <= MAX_NAME_BYTES).then(|| name.to_owned())
 }
 
 fn rust(n: Ts, src: &str, scope: &Scope) -> Option<Item> {
@@ -598,9 +616,9 @@ fn pattern_name(n: Ts, src: &str) -> Option<String> {
 /// Last segment of a Rust type annotation.
 fn type_name(n: Ts, src: &str) -> Option<String> {
     match n.kind() {
-        "type_identifier" | "primitive_type" => Some(text(n, src).to_owned()),
+        "type_identifier" | "primitive_type" => short(text(n, src)),
         "scoped_type_identifier" | "scoped_identifier" => {
-            field(n, "name").map(|name| text(name, src).to_owned())
+            field(n, "name").and_then(|name| short(text(name, src)))
         }
         "generic_type" | "reference_type" | "pointer_type" => {
             field(n, "type").and_then(|t| type_name(t, src))
@@ -1278,5 +1296,80 @@ export function Page({ onClose, items }) {
         );
         let py = run("c.py", "class C(mixins.M):\n    pass\n");
         assert!(py.refs.iter().all(|r| !r.member));
+    }
+
+    #[test]
+    fn a_name_past_the_limit_is_left_out_not_cut() {
+        let fits = "é".repeat(MAX_NAME_BYTES / 2);
+        let long = format!("{fits}é");
+        let src = format!("mod {long} {{ fn a() {{}} }}\nmod {fits} {{ fn b() {{}} }}");
+        let f = run("a.rs", &src);
+        let inner = format!("{fits}::b");
+        assert_eq!(
+            defs(&f),
+            [
+                (NodeKind::Function, "a"),
+                (NodeKind::Module, fits.as_str()),
+                (NodeKind::Function, inner.as_str()),
+            ]
+        );
+    }
+
+    #[test]
+    fn nesting_cannot_grow_a_qualified_name_past_the_limit() {
+        let m = "m".repeat(150);
+        let open = format!("mod {m} {{ ").repeat(8);
+        let f = run("a.rs", &format!("{open}fn deep() {{}}{}", " }".repeat(8)));
+        assert_eq!(f.nodes.len(), 1 + 3 + 1);
+        assert!(
+            f.nodes[1..]
+                .iter()
+                .all(|n| n.qualified_name.len() <= MAX_PATH_BYTES)
+        );
+    }
+
+    #[test]
+    fn no_language_copies_an_oversized_name() {
+        let n = "n".repeat(MAX_PATH_BYTES + 1);
+        for (path, src) in [
+            ("a.rs", "mod N { fn a() {} }"),
+            ("a.rs", "impl N { fn a(&self) { self.b(); } }"),
+            ("a.rs", "fn a(x: N) { x.b(); x.c(); }"),
+            ("a.py", "from N.m import b, c\ndef a():\n    b()\n    c()\n"),
+            ("a.py", "import N.m as x\ndef a():\n    x.b()\n    x.c()\n"),
+            ("a.ts", "class N { a() { this.b(); } }"),
+            (
+                "a.ts",
+                "import { b, c } from 'N';\nfunction a() { b(); c(); }",
+            ),
+            (
+                "a.ts",
+                "import { N as b } from './m';\nfunction a() { b(); }",
+            ),
+            (
+                "a.go",
+                "package p\nimport x \"example.com/N\"\nfunc a() { x.B() }\n",
+            ),
+            ("A.java", "import p.N.B;\nclass A { void a() { B.b(); } }"),
+            ("a.dart", "extension on N { void a() { this.b(); } }"),
+        ] {
+            let f = run(path, &src.replace('N', &n));
+            let nodes = f.nodes[1..]
+                .iter()
+                .flat_map(|x| [x.name.len(), x.qualified_name.len()]);
+            // An import names its target once; only what it is called through is copied.
+            let refs = f.refs.iter().flat_map(|r| {
+                let target = (r.kind != EdgeKind::Imports).then_some(&r.target);
+                [target, r.hint.as_ref(), r.module.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .map(String::len)
+            });
+            assert!(
+                nodes.chain(refs).all(|len| len <= MAX_PATH_BYTES),
+                "{path}: {src}"
+            );
+            assert!(f.nodes[1..].iter().any(|x| x.name == "a"), "{path}: {src}");
+        }
     }
 }

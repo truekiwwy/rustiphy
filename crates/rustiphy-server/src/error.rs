@@ -106,14 +106,18 @@ impl IntoResponse for AppError {
 
 impl From<CoreError> for AppError {
     fn from(e: CoreError) -> Self {
-        if !matches!(e, CoreError::Config { .. }) {
+        let CoreError::Config { path, .. } = &e else {
             return Self::internal(e);
-        }
+        };
+        // The index refuses links with the same variant as a bad configuration.
+        let linked = path.is_symlink();
         // Quoting the file would show it to keys that do not see its repository.
         crate::log("error", json!({ "cause": e.to_string() }));
-        Self::Conflict(
-            "a repository of this workspace has an invalid rustiphy.toml: fix it, push, and sync again",
-        )
+        Self::Conflict(if linked {
+            "a repository of this workspace has a symbolic link at .rustiphy, which is refused: remove it and sync again"
+        } else {
+            "a repository of this workspace has an invalid rustiphy.toml: fix it, push, and sync again"
+        })
     }
 }
 
@@ -139,3 +143,24 @@ internal!(
     std::io::Error,
     tokio::task::JoinError
 );
+
+#[cfg(all(test, unix))]
+mod tests {
+    use rustiphy_core::storage::GraphStore;
+
+    use super::*;
+
+    #[test]
+    fn a_linked_index_folder_is_not_reported_as_a_bad_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join(".rustiphy")).unwrap();
+        let refused = GraphStore::open_or_create(&GraphStore::default_path(dir.path()));
+        let message = AppError::from(refused.err().unwrap()).to_string();
+        assert!(message.contains("symbolic link at .rustiphy"), "{message}");
+        assert!(!message.contains("rustiphy.toml"), "{message}");
+        assert!(
+            !message.contains(&*dir.path().to_string_lossy()),
+            "{message}"
+        );
+    }
+}

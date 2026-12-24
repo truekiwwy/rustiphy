@@ -11,6 +11,7 @@ use super::schema;
 use crate::extract::{field, named_children, text};
 use crate::imports::{self, DEFAULT, Import, js_module};
 use crate::lang::Lang;
+use crate::model::{MAX_NAME_BYTES, MAX_PATH_BYTES};
 
 /// Without one of these words a file declares no route and calls no API.
 const HINTS: &[&str] = &[
@@ -121,6 +122,13 @@ impl<'s> File<'s, '_> {
     /// A string expression with [`DYNAMIC`] for each part known at run time
     /// only; `None` when nothing says it is a string.
     fn string(&self, n: Ts) -> Option<String> {
+        // Constants built from one another double at each step, and a prefix is
+        // copied into every route under it.
+        self.unbounded_string(n)
+            .filter(|s| s.len() <= MAX_PATH_BYTES)
+    }
+
+    fn unbounded_string(&self, n: Ts) -> Option<String> {
         let dynamic = || DYNAMIC.to_string();
         match n.kind() {
             "string" | "template_string" | "string_literal" | "raw_string_literal" => {
@@ -179,6 +187,18 @@ impl<'s> File<'s, '_> {
     /// A string whose whole value is in the source.
     fn literal(&self, n: Ts) -> Option<String> {
         self.string(n).filter(|s| !s.contains(DYNAMIC))
+    }
+
+    /// Keeps a route unless it repeats a name too long to be copied into each one.
+    fn route(&mut self, route: Route) {
+        let names = [
+            Some(&route.router),
+            Some(&route.path),
+            route.handler.as_ref(),
+        ];
+        if names.iter().flatten().all(|n| n.len() <= MAX_PATH_BYTES) {
+            self.facts.routes.push(route);
+        }
     }
 
     fn router(&mut self, key: &str, root: bool, prefix: Option<String>) {
@@ -521,7 +541,7 @@ impl<'s> File<'s, '_> {
             .literal(path)
             .filter(|p| p.is_empty() || p.starts_with(['/', '*']))?;
         let router = self.js_receiver(receiver)?;
-        self.facts.routes.push(Route {
+        self.route(Route {
             method: verb(method),
             path,
             router,
@@ -564,7 +584,7 @@ impl<'s> File<'s, '_> {
                 start: start(n),
                 end: end(n),
             };
-            self.facts.routes.push(route);
+            self.route(route);
         }
         Some(())
     }
@@ -823,7 +843,7 @@ impl<'s> File<'s, '_> {
         };
         let name = field(field(definition, "definition")?, "name")?;
         for method in methods {
-            self.facts.routes.push(Route {
+            self.route(Route {
                 method,
                 path: path.clone(),
                 router: router.to_owned(),
@@ -931,7 +951,7 @@ impl<'s> File<'s, '_> {
         let (router, prefix) = self.rust_place(call)?;
         let path = format!("{}/{}", prefix?, path.trim_start_matches('/'));
         for (method, handler) in handlers {
-            self.facts.routes.push(Route {
+            self.route(Route {
                 method,
                 path: path.clone(),
                 router: router.clone(),
@@ -1045,7 +1065,10 @@ impl<'s> File<'s, '_> {
     /// Router a builder call belongs to, and the inline prefixes around it
     /// (`None` when one of them is not a literal).
     fn rust_place(&mut self, call: Ts) -> Option<(String, Option<String>)> {
-        let function = self.function_of(call)?;
+        // Every route and mount of the function holds a copy of its name.
+        let function = self
+            .function_of(call)
+            .filter(|f| f.len() <= MAX_NAME_BYTES)?;
         let mut prefix = Some(String::new());
         let mut outer = |p: Option<String>| {
             prefix = p.zip(prefix.take()).map(|(a, b)| join(&a, &b));
