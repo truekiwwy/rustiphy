@@ -668,9 +668,14 @@ impl<'r> Linker<'r> {
             let g = &self.repos[repo].graph;
             let home = directory(manifest);
             for (rel, state) in &g.files {
-                let Some(inner) = rel.strip_prefix(home).map(|r| r.trim_start_matches('/')) else {
+                // Excluded files are left out of the workspace, routes included.
+                if self.repos[repo].excludes(rel) || !within(rel, home) {
                     continue;
-                };
+                }
+                let inner = rel
+                    .strip_prefix(home)
+                    .unwrap_or(rel.as_str())
+                    .trim_start_matches('/');
                 let inner = inner.strip_prefix("src/").unwrap_or(inner);
                 let Some((stem, ext)) = inner.rsplit_once('.') else {
                     continue;
@@ -764,6 +769,9 @@ impl<'r> Linker<'r> {
             let mut found: Vec<(String, String, String)> = Vec::new();
             let mut ambiguous = 0;
             for (rel, state) in &r.graph.files {
+                if r.excludes(rel) {
+                    continue;
+                }
                 let graph = r.graph.graph();
                 let mut via: HashMap<&str, &str> = HashMap::new();
                 if state.lang == Lang::RUST {

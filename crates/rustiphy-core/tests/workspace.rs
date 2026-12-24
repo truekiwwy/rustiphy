@@ -644,3 +644,101 @@ fn a_restricted_graph_holds_nothing_of_the_other_repositories() {
     let every: BTreeSet<String> = ws.repos.iter().map(|r| r.id.clone()).collect();
     assert_eq!(dump(&restrict(&full, &every)), dump(&full));
 }
+
+#[test]
+fn excluded_files_give_no_next_routes_and_no_protobuf_links() {
+    let proto = "syntax = \"proto3\";\npackage p.v1;\noption go_package = \"ex.com/gen/p\";\nmessage Item { string id = 1; }\n";
+    let route = "export async function GET() { return Response.json({}); }\n";
+    let dir = workspace(&[
+        ("idl/p.proto", proto),
+        ("web/package.json", "{\"dependencies\": {\"next\": \"15\"}}"),
+        ("web/app/internal/status/route.ts", route),
+        ("web/app/ping/route.ts", route),
+        (
+            "web/app/page.tsx",
+            "export default function Page() { fetch('/internal/status'); fetch('/ping'); return null; }\n",
+        ),
+        ("web/excluded.ts", "import { Item } from './gen/p_pb';\n"),
+        ("web/kept.ts", "import { Item } from './gen/p_pb';\n"),
+    ]);
+    let config = "[workspace]\nname = \"t\"\n[[repo]]\nid = \"idl\"\npath = \"idl\"\n[[repo]]\nid = \"web\"\npath = \"web\"\nexclude = [\"app/internal/\", \"excluded.ts\"]\n";
+    write(dir.path(), FILE_NAME, config);
+    let ws = open(dir.path());
+    let found = links(&ws);
+    assert!(
+        found.iter().all(|l| !l.contains("internal") && !l.contains("excluded.ts")),
+        "{found:?}"
+    );
+    assert!(
+        found.iter().any(|l| l.contains("web:app/ping/route.ts::GET /ping")),
+        "{found:?}"
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|l| l.contains("p.proto"))
+            .cloned()
+            .collect::<Vec<String>>(),
+        ["contract web:kept.ts -> idl:p.proto::Item"]
+    );
+    assert!(routes(&ws).iter().all(|r| !r.contains("internal")));
+}
+
+#[test]
+fn a_parameter_hides_a_constant_of_the_same_name() {
+    let dir = workspace(&[
+        (
+            "api/main.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n@app.get(\"/api/health\")\ndef health():\n    return 0\n",
+        ),
+        (
+            "web/src/api.ts",
+            "const url = \"/api/health\";\nexport function ping(url: string) { return fetch(url); }\n",
+        ),
+        (
+            "web/src/other.ts",
+            "const url = \"/api/health\";\nexport const direct = () => fetch(url);\n",
+        ),
+    ]);
+    assert_eq!(
+        links(&open(dir.path())),
+        ["http_call web:src/other.ts::direct -> api:main.py::GET /api/health"]
+    );
+}
+
+#[test]
+fn next_route_folders_match_whole_names_only() {
+    let route = "export default function handler() { return 1; }\n";
+    let dir = workspace(&[
+        ("web/dashboard/package.json", "{\"dependencies\": {\"next\": \"15\"}}"),
+        ("web/dashboard/pages/api/y.ts", route),
+        ("web/dashboardpages/api/x.ts", route),
+        ("web/client.ts", "fetch('/api/x'); fetch('/api/y');\n"),
+    ]);
+    assert_eq!(
+        links(&open(dir.path())),
+        ["http_call web:client.ts -> web:dashboard/pages/api/y.ts::ANY /api/y"]
+    );
+}
+
+#[test]
+fn gql_strings_and_quoted_resolver_keys_are_read() {
+    let dir = workspace(&[
+        (
+            "idl/s.graphql",
+            "type Query {\n  items: [Item]\n  user(id: ID): Item\n}\ntype Item {\n  id: ID\n}\n",
+        ),
+        ("web/package.json", "{\"dependencies\": {\"@apollo/server\": \"4\"}}"),
+        (
+            "web/q.ts",
+            "export function load() { return gql(\"query { user(id: 1) { id } }\"); }\nexport const resolvers = { \"Query\": { \"items\": () => [] } };\n",
+        ),
+    ]);
+    assert_eq!(
+        links(&open(dir.path())),
+        [
+            "contract web:q.ts::load -> idl:s.graphql::Query.user",
+            "contract web:q.ts::resolvers -> idl:s.graphql::Query.items",
+        ]
+    );
+}

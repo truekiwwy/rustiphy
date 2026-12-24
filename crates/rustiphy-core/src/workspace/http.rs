@@ -1,8 +1,8 @@
 //! HTTP routes and client calls read from syntax trees. Only literals count: a
 //! path, prefix or method built at run time is recorded as unknown, not guessed.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node as Ts;
 
@@ -62,6 +62,7 @@ pub(super) fn extract(rel: &str, lang: Lang, src: &str, facts: &mut Facts) {
         rel,
         src,
         consts: HashMap::new(),
+        shadowed: shadowing(&nodes, src),
         imports: HashMap::new(),
         facts,
     };
@@ -77,6 +78,8 @@ struct File<'s, 'f> {
     src: &'s str,
     /// String constants; `None` once a name has two values.
     consts: HashMap<&'s str, Option<String>>,
+    /// Names the file binds as a parameter or local: they hide a constant of the same name.
+    shadowed: HashSet<&'s str>,
     imports: HashMap<String, Reference>,
     facts: &'f mut Facts,
 }
@@ -100,9 +103,61 @@ fn ancestors(n: Ts) -> impl Iterator<Item = Ts> {
     std::iter::successors(n.parent(), Ts::parent)
 }
 
+/// `text` without one pair of matching quotes around it.
+fn unquoted(text: &str) -> &str {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next_back()) {
+        (Some(q @ ('"' | '\'' | '`')), Some(last)) if last == q => &text[1..text.len() - 1],
+        _ => text,
+    }
+}
+
+/// Names bound as a parameter or as a local (`let`, `var`, a non-`const`
+/// declarator) anywhere in the file. A constant of the same name is not
+/// trusted in such a file, because the binding shadows it.
+fn shadowing<'s>(nodes: &[Ts], src: &'s str) -> HashSet<&'s str> {
+    let mut out = HashSet::new();
+    let mut bind = |n: Option<Ts>| {
+        if let Some(n) = n.filter(|n| n.kind() == "identifier") {
+            out.insert(text(n, src));
+        }
+    };
+    for &n in nodes {
+        match n.kind() {
+            "required_parameter" | "optional_parameter" | "parameter" | "let_declaration" => {
+                bind(field(n, "pattern"));
+            }
+            "arrow_function" => bind(field(n, "parameter")),
+            "default_parameter" | "typed_default_parameter" => bind(field(n, "name")),
+            "typed_parameter" => bind(n.named_child(0)),
+            "formal_parameters" | "parameters" | "lambda_parameters" => {
+                for c in named_children(n) {
+                    bind(Some(c));
+                }
+            }
+            "variable_declarator" => {
+                let constant = n.parent().is_some_and(|p| text(p, src).starts_with("const"));
+                if !constant {
+                    bind(field(n, "name"));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 impl<'s> File<'s, '_> {
     fn text(&self, n: Ts) -> &'s str {
         text(n, self.src)
+    }
+
+    /// The value of the string constant `name`, unless a binding shadows it.
+    fn constant_named(&self, name: &str) -> Option<String> {
+        if self.shadowed.contains(name) {
+            return None;
+        }
+        self.consts.get(name).cloned().flatten()
     }
 
     fn constant(&mut self, name: Ts, value: Ts) {
@@ -140,7 +195,7 @@ impl<'s> File<'s, '_> {
                 }
                 Some(out)
             }
-            "identifier" => self.consts.get(self.text(n)).cloned().flatten(),
+            "identifier" => self.constant_named(self.text(n)),
             "binary_expression" | "binary_operator" => {
                 let op = field(n, "operator").map(|o| self.text(o));
                 let sides = [field(n, "left")?, field(n, "right")?].map(|s| self.string(s));
@@ -166,7 +221,7 @@ impl<'s> File<'s, '_> {
                 while let Some(open) = rest.find('{') {
                     out.push_str(&rest[..open]);
                     let close = open + rest[open..].find('}')?;
-                    let known = self.consts.get(&rest[open + 1..close]).cloned().flatten();
+                    let known = self.constant_named(&rest[open + 1..close]);
                     out.push_str(&known.unwrap_or_else(dynamic));
                     rest.drain(..=close);
                 }
@@ -637,13 +692,19 @@ impl<'s> File<'s, '_> {
             arg.named_child(0)
         };
         if let Some(doc) = doc.filter(|d| matches!(d.kind(), "template_string" | "string")) {
-            schema::graphql_document(self.text(doc).trim_matches('`'), start(doc), self.facts);
+            let raw = self.text(doc);
+            let body = if doc.kind() == "string" {
+                unquoted(raw)
+            } else {
+                raw.trim_matches('`')
+            };
+            schema::graphql_document(body, start(doc), self.facts);
         }
     }
 
-    /// `Query: { user: ... }` in a resolver map.
+    /// `Query: { user: ... }` in a resolver map. Quoted keys count as their name.
     fn js_resolver(&mut self, n: Ts) -> Option<()> {
-        let owner = self.text(field(n, "key")?);
+        let owner = self.text(field(n, "key")?).trim_matches(['"', '\'']);
         let map = field(n, "value").filter(|v| v.kind() == "object")?;
         if !matches!(owner, "Query" | "Mutation" | "Subscription") {
             return None;
@@ -658,7 +719,7 @@ impl<'s> File<'s, '_> {
             if let Some(name) = name {
                 self.facts.resolvers.push(super::facts::Field {
                     owner: owner.to_owned(),
-                    name: self.text(name).to_owned(),
+                    name: self.text(name).trim_matches(['"', '\'']).to_owned(),
                     line: start(c),
                     signature: String::new(),
                 });
