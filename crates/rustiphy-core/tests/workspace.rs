@@ -516,6 +516,24 @@ fn client_calls_need_a_literal_url_method_and_owner() {
 }
 
 #[test]
+fn many_routes_and_calls_link_one_to_one() {
+    const N: usize = 2000;
+    let mut api = "from fastapi import FastAPI\napp = FastAPI()\n".to_owned();
+    let mut web = String::new();
+    for i in 0..N {
+        api.push_str(&format!("@app.get(\"/u/{i}\")\ndef r{i}():\n    return 0\n"));
+        web.push_str(&format!("export const c{i} = () => fetch('/u/{i}');\n"));
+    }
+    let dir = workspace(&[("api/main.py", api.as_str()), ("web/a.ts", web.as_str())]);
+    let ws = open(dir.path());
+    let mut expected: Vec<String> = (0..N)
+        .map(|i| format!("http_call web:a.ts::c{i} -> api:main.py::GET /u/{i}"))
+        .collect();
+    expected.sort();
+    assert_eq!(links(&ws), expected);
+}
+
+#[test]
 fn packages_link_by_path_name_and_public_symbols() {
     let dir = workspace(&[
         ("shared/Cargo.toml", "[package]\nname = \"demo-shared\"\n"),

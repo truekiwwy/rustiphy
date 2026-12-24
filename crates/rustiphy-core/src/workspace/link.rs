@@ -42,7 +42,7 @@ struct Endpoint {
     id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Segment {
     Static(String),
     Param,
@@ -115,6 +115,82 @@ fn matches(called: &[Segment], declared: &[Segment]) -> Option<usize> {
         }
     }
     Some(exact)
+}
+
+/// Paths of one method. Each node has a child per literal segment and one for
+/// a declared parameter, so a lookup follows only the branches that can match.
+#[derive(Default)]
+struct Trie {
+    /// Indexes of the endpoints whose path ends at this node.
+    ends: Vec<usize>,
+    children: HashMap<Segment, Trie>,
+}
+
+impl Trie {
+    fn insert(&mut self, segments: &[Segment], index: usize) {
+        match segments.split_first() {
+            None => self.ends.push(index),
+            Some((first, rest)) => self
+                .children
+                .entry(first.clone())
+                .or_default()
+                .insert(rest, index),
+        }
+    }
+
+    /// Adds to `found` the indexes of the paths `matches` accepts for `called`.
+    fn find(&self, called: &[Segment], found: &mut Vec<usize>) {
+        let Some((first, rest)) = called.split_first() else {
+            found.extend(&self.ends);
+            return;
+        };
+        // A declared parameter takes any segment; a literal takes only itself.
+        if let Some(child) = self.children.get(&Segment::Param) {
+            child.find(rest, found);
+        }
+        if let (Segment::Static(_), Some(child)) = (first, self.children.get(first)) {
+            child.find(rest, found);
+        }
+    }
+}
+
+/// Endpoints of one kind, indexed by method and path so that a call only
+/// meets the endpoints that could answer it.
+struct Table {
+    all: Vec<Endpoint>,
+    /// One trie per method, holding indexes into `all`.
+    tries: HashMap<String, Trie>,
+}
+
+impl Table {
+    fn new(all: Vec<Endpoint>) -> Self {
+        let mut tries: HashMap<String, Trie> = HashMap::new();
+        for (i, e) in all.iter().enumerate() {
+            tries
+                .entry(e.method.clone())
+                .or_default()
+                .insert(&e.segments, i);
+        }
+        Self { all, tries }
+    }
+
+    /// Indexes into `all` of the endpoints that take a call with `method` and
+    /// `path`, in their original order.
+    fn candidates(&self, method: &str, path: &[Segment]) -> Vec<usize> {
+        let keys = if method == "ANY" {
+            vec!["ANY"]
+        } else {
+            vec![method, "ANY"]
+        };
+        let mut found = Vec::new();
+        for key in keys {
+            if let Some(trie) = self.tries.get(key) {
+                trie.find(path, &mut found);
+            }
+        }
+        found.sort_unstable();
+        found
+    }
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -383,16 +459,24 @@ impl<'r> Linker<'r> {
     // HTTP
 
     fn http(&mut self, calls: bool, contracts: bool) {
-        let operations = self.operations();
+        let operations = Table::new(self.operations());
         let mut routes = self.routes();
         routes.extend(self.next_routes());
+        let routes = Table::new(routes);
         if contracts {
-            for route in &routes {
-                let hits = operations.iter().filter(|o| {
-                    o.segments == route.segments
-                        && (route.method == "ANY" || o.method == route.method)
-                });
-                let hits: Vec<&Endpoint> = hits.collect();
+            // Operations by their exact path; a route is described only by these.
+            let mut by_path: HashMap<&[Segment], Vec<&Endpoint>> = HashMap::new();
+            for op in &operations.all {
+                by_path.entry(op.segments.as_slice()).or_default().push(op);
+            }
+            for route in &routes.all {
+                let hits: Vec<&Endpoint> = by_path
+                    .get(route.segments.as_slice())
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|o| route.method == "ANY" || o.method == route.method)
+                    .collect();
                 let specs: BTreeSet<usize> = hits.iter().map(|o| o.repo).collect();
                 if specs.contains(&route.repo) {
                     continue;
@@ -421,8 +505,8 @@ impl<'r> Linker<'r> {
     fn call(
         &mut self,
         (repo, rel, facts, call): (usize, &str, &Facts, &HttpCall),
-        (routes, link_routes): (&[Endpoint], bool),
-        (operations, link_operations): (&[Endpoint], bool),
+        (routes, link_routes): (&Table, bool),
+        (operations, link_operations): (&Table, bool),
     ) {
         let url = match &call.client {
             None => Some(call.url.clone()),
@@ -463,10 +547,12 @@ impl<'r> Linker<'r> {
             return self.miss("HTTP call to a host no repository declares");
         }
         let reach =
-            |all: &[Endpoint], claimed: Option<&HashSet<usize>>| -> Vec<(usize, usize, String)> {
-                all.iter()
+            |table: &Table, claimed: Option<&HashSet<usize>>| -> Vec<(usize, usize, String)> {
+                table
+                    .candidates(method, &path)
+                    .into_iter()
+                    .map(|i| &table.all[i])
                     .filter(|e| claimed.is_none_or(|c| c.contains(&e.repo)))
-                    .filter(|e| e.method == *method || e.method == "ANY")
                     .filter_map(|e| Some((matches(&path, &e.segments)?, e.repo, e.id.clone())))
                     .collect()
             };
@@ -1241,6 +1327,49 @@ mod tests {
             "ftp://h/users",
         ] {
             assert_eq!(url(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn indexed_candidates_are_what_a_full_scan_accepts() {
+        let endpoint = |method: &str, path: &str| Endpoint {
+            repo: 0,
+            method: method.to_owned(),
+            segments: route_segments(path).unwrap(),
+            id: format!("{method} {path}"),
+        };
+        let mut all = Vec::new();
+        for i in 0..1000 {
+            all.push(endpoint("GET", &format!("/items/{i}")));
+            all.push(endpoint("ANY", &format!("/items/:id/{}", i % 7)));
+        }
+        all.push(endpoint("POST", "/items/:id/:sub"));
+        all.push(endpoint("ANY", "/"));
+        let table = Table::new(all);
+        // Each literal route `GET /items/i` sits at index 2 * i.
+        let five = route_segments("/items/5").unwrap();
+        assert_eq!(table.candidates("GET", &five), [10]);
+        let dynamic = route_segments("/items/:id/:sub").unwrap();
+        assert_eq!(table.candidates("POST", &dynamic), [2000]);
+        // 2,000 literal calls, 2,000 dynamic ones and 2,000 with another literal tail.
+        let mut calls: Vec<(&str, Vec<Segment>)> = Vec::new();
+        for i in 0..2000 {
+            calls.push(("GET", route_segments(&format!("/items/{i}")).unwrap()));
+            calls.push(("POST", dynamic.clone()));
+            let tail = format!("/items/{}/x", i % 9);
+            calls.push(("DELETE", route_segments(&tail).unwrap()));
+        }
+        calls.push(("GET", Vec::new()));
+        for (method, path) in &calls {
+            let scan: Vec<usize> = table
+                .all
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.method == *method || e.method == "ANY")
+                .filter(|(_, e)| matches(path, &e.segments).is_some())
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(table.candidates(method, path), scan, "{method} {path:?}");
         }
     }
 

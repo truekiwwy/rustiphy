@@ -16,8 +16,22 @@ fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("built-in pattern is valid")
 }
 
-fn line_at(src: &str, byte: usize) -> u32 {
-    src[..byte].matches('\n').count() as u32 + 1
+/// Offsets of the newlines of one source text, so that a line is found by search.
+struct LineIndex {
+    newlines: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(src: &str) -> Self {
+        Self {
+            newlines: src.match_indices('\n').map(|(at, _)| at).collect(),
+        }
+    }
+
+    /// The line, counted from 1, that holds `byte`.
+    fn line(&self, byte: usize) -> u32 {
+        self.newlines.partition_point(|&at| at < byte) as u32 + 1
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,11 +245,12 @@ pub(super) fn included_protos(rel: &str, src: &str) -> Vec<(String, String)> {
 pub(super) fn contract_literals(src: &str, out: &mut Vec<Name>) {
     static PATHS: LazyLock<Regex> =
         LazyLock::new(|| regex(r#"["'`]([\w@./\\-]+\.(?:proto|graphqls?|gql|ya?ml|json))["'`]"#));
+    let lines = LineIndex::new(src);
     for c in PATHS.captures_iter(src) {
         let m = c.get(1).expect("group 1 always takes part");
         out.push(Name {
             name: m.as_str().replace('\\', "/"),
-            line: line_at(src, m.start()),
+            line: lines.line(m.start()),
         });
     }
 }
@@ -297,7 +312,8 @@ fn tokens(src: &str) -> Vec<(Token<'_>, usize)> {
 /// Root fields a GraphQL document defines or selects. `line` is where `src` starts.
 pub(super) fn graphql_document(src: &str, line: u32, facts: &mut Facts) {
     let toks = tokens(src);
-    let at = |byte: usize| line + line_at(src, byte) - 1;
+    let lines = LineIndex::new(src);
+    let at = |byte: usize| line + lines.line(byte) - 1;
     let mut i = 0;
     while i < toks.len() {
         let (tok, start) = toks[i];
@@ -519,6 +535,46 @@ mod tests {
             .collect();
         assert_eq!(uses, [("user", 11), ("add", 14)]);
         assert_eq!(f.graphql_types[0].name, "Query");
+    }
+
+    #[test]
+    fn line_index_matches_a_count_of_newlines_before_each_byte() {
+        let src = "a\n\nbé\nc\n\ncontinued";
+        let index = LineIndex::new(src);
+        let starts = src.char_indices().map(|(at, _)| at).chain([src.len()]);
+        for byte in starts {
+            let counted = src[..byte].matches('\n').count() as u32 + 1;
+            assert_eq!(index.line(byte), counted, "byte {byte}");
+        }
+    }
+
+    #[test]
+    fn many_matches_keep_their_own_lines() {
+        let mut src = String::new();
+        for i in 0..2000 {
+            src.push_str(&format!("const a{i} = 'x{i}.json';\n"));
+        }
+        let mut names = Vec::new();
+        contract_literals(&src, &mut names);
+        assert_eq!(names.len(), 2000);
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(name.name, format!("x{i}.json"));
+            assert_eq!(name.line, i as u32 + 1);
+        }
+
+        // Field `f{i}` is on line `i + 2` of the document, which starts at line 5.
+        let mut doc = String::from("type Query {\n");
+        for i in 0..2000 {
+            doc.push_str(&format!("  f{i}: Int\n"));
+        }
+        doc.push_str("}\n");
+        let mut facts = Facts::default();
+        graphql_document(&doc, 5, &mut facts);
+        assert_eq!(facts.graphql_fields.len(), 2000);
+        for (i, field) in facts.graphql_fields.iter().enumerate() {
+            assert_eq!(field.name, format!("f{i}"));
+            assert_eq!(field.line, i as u32 + 6);
+        }
     }
 
     #[test]
