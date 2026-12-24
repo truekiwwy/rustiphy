@@ -19,6 +19,10 @@ use crate::tenant::now;
 /// How long someone has to sign in at the provider.
 const PENDING: Duration = Duration::from_secs(600);
 const MAX_PENDING: usize = 1000;
+/// Attempts one client may have pending.
+const MAX_PER_CLIENT: usize = 20;
+/// How long the provider's description of itself is reused.
+const DISCOVERY_LIFE: Duration = Duration::from_secs(300);
 /// Tolerated difference between the clocks, in seconds.
 const SKEW: u64 = 60;
 
@@ -55,7 +59,8 @@ pub struct Sso {
     provider: Box<dyn IdentityProvider>,
     domains: Vec<DomainRule>,
     redirect_uri: String,
-    attempts: Mutex<HashMap<String, (Attempt, Instant)>>,
+    /// By state: the attempt, when it began and which client asked.
+    attempts: Mutex<HashMap<String, (Attempt, Instant, String)>>,
 }
 
 impl Sso {
@@ -69,7 +74,7 @@ impl Sso {
     }
 
     /// Starts a sign-in: the state to keep in a cookie, and where to go.
-    pub async fn begin(&self) -> Result<(String, String), AppError> {
+    pub async fn begin(&self, client: &str) -> Result<(String, String), AppError> {
         let state = random_hex::<32>();
         let attempt = Attempt {
             nonce: random_hex::<32>(),
@@ -80,11 +85,22 @@ impl Sso {
             .authorize_url(&state, &attempt, &self.redirect_uri)
             .await?;
         let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
-        attempts.retain(|_, (_, at)| at.elapsed() < PENDING);
-        if attempts.len() >= MAX_PENDING {
-            return Err(AppError::RateLimited(60));
+        attempts.retain(|_, (_, at, _)| at.elapsed() < PENDING);
+        // Refusing would let one client lock everyone out: the oldest attempt
+        // makes room instead, of this client first.
+        let own = attempts.values().filter(|a| a.2 == client).count();
+        if own >= MAX_PER_CLIENT || attempts.len() >= MAX_PENDING {
+            let oldest = attempts
+                .iter()
+                .filter(|(_, a)| own < MAX_PER_CLIENT || a.2 == client)
+                .min_by_key(|(_, a)| a.1)
+                .map(|(state, _)| state.clone());
+            if let Some(oldest) = oldest {
+                attempts.remove(&oldest);
+            }
         }
-        attempts.insert(state.clone(), (attempt, Instant::now()));
+        let pending = (attempt, Instant::now(), client.to_owned());
+        attempts.insert(state.clone(), pending);
         Ok((state, url))
     }
 
@@ -103,8 +119,8 @@ impl Sso {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(state);
-        let (attempt, _) = found
-            .filter(|(_, at)| at.elapsed() < PENDING)
+        let (attempt, ..) = found
+            .filter(|(_, at, _)| at.elapsed() < PENDING)
             .ok_or(AppError::Unauthorized)?;
         let email = self
             .provider
@@ -127,9 +143,10 @@ impl Sso {
 struct Oidc {
     config: OidcConfig,
     http: reqwest::Client,
+    discovered: Mutex<Option<(Instant, Discovery)>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Discovery {
     issuer: String,
     authorization_endpoint: String,
@@ -174,10 +191,21 @@ impl Oidc {
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(10))
                 .build()?,
+            discovered: Mutex::default(),
         })
     }
 
     async fn discover(&self) -> Result<Discovery, AppError> {
+        let fresh = self
+            .discovered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < DISCOVERY_LIFE)
+            .map(|(_, found)| found.clone());
+        if let Some(found) = fresh {
+            return Ok(found);
+        }
         let issuer = &self.config.issuer;
         let url = format!(
             "{}/.well-known/openid-configuration",
@@ -201,6 +229,8 @@ impl Oidc {
         {
             return Err(unreachable("its endpoints do not use https"));
         }
+        let mut cached = self.discovered.lock().unwrap_or_else(|e| e.into_inner());
+        *cached = Some((Instant::now(), found.clone()));
         Ok(found)
     }
 
@@ -322,6 +352,40 @@ mod tests {
 
     use super::*;
     use crate::config::Secret;
+
+    struct Nobody;
+
+    impl IdentityProvider for Nobody {
+        fn authorize_url<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a Attempt,
+            _: &'a str,
+        ) -> Pending<'a, String> {
+            Box::pin(async { Ok(String::new()) })
+        }
+
+        fn email<'a>(&'a self, _: &'a str, _: &'a Attempt, _: &'a str) -> Pending<'a, String> {
+            Box::pin(async { Err(AppError::Unauthorized) })
+        }
+    }
+
+    #[tokio::test]
+    async fn one_client_cannot_crowd_out_the_others() {
+        let sso = Sso {
+            provider: Box::new(Nobody),
+            domains: Vec::new(),
+            redirect_uri: String::new(),
+            attempts: Mutex::default(),
+        };
+        let (victim, _) = sso.begin("a").await.unwrap();
+        for _ in 0..MAX_PENDING + 10 {
+            sso.begin("b").await.unwrap();
+        }
+        let attempts = sso.attempts.lock().unwrap();
+        assert!(attempts.contains_key(&victim));
+        assert_eq!(attempts.len(), MAX_PER_CLIENT + 1);
+    }
 
     #[test]
     fn a_token_for_someone_else_or_another_attempt_is_refused() {

@@ -298,9 +298,12 @@ async fn logout(
     ((gone("/admin"), gone(CHECKOUT)), to_login()).into_response()
 }
 
-async fn sso_begin(State(app): State<Arc<App>>) -> Result<Response, AppError> {
+async fn sso_begin(
+    State(app): State<Arc<App>>,
+    Extension(client): Extension<Client>,
+) -> Result<Response, AppError> {
     let sso = app.sso.as_ref().ok_or(AppError::NotFound("page"))?;
-    let (state, url) = sso.begin().await?;
+    let (state, url) = sso.begin(&client.0).await?;
     let life = Duration::from_secs(600);
     let cookie = set_cookie(&app, SSO_STATE, &state, "/auth", life);
     Ok((cookie, Redirect::to(&url)).into_response())
@@ -492,11 +495,11 @@ fn apply(
                         .map_err(|_| AppError::invalid("the lifetime is a number of days"))?,
                 ),
             };
-            let token = store.create_key(org, actor, grant(fields), days)?;
+            let token = store.create_key(org, actor, user.role, grant(fields), days)?;
             return Ok(Some(new_key(&token)));
         }
         "rotate-key" => {
-            let token = store.rotate_key(org, actor, field("id"))?;
+            let token = store.rotate_key(org, actor, user.role, field("id"))?;
             return Ok(Some(new_key(&token)));
         }
         "revoke-key" => store.revoke_key(org, actor, field("id"))?,

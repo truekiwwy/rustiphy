@@ -32,6 +32,9 @@ const DEFAULT_SOURCE_LINES: usize = 200;
 const MAX_SOURCE_LINES: usize = 1000;
 /// Below this not even the headers fit.
 const MIN_BUDGET: usize = 100;
+/// Each symbol of a slice scans the whole graph, as does each word of a search.
+const MAX_SEEDS: usize = 32;
+const MAX_QUERY_BYTES: usize = 500;
 
 fn budget(asked: Option<usize>, default: usize) -> usize {
     asked.unwrap_or(default).clamp(MIN_BUDGET, MAX_BUDGET)
@@ -176,7 +179,7 @@ pub struct RustiphyMcp {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct MapParams {
-    #[schemars(description = "Largest communities to list (default 20)")]
+    #[schemars(description = "Largest communities to list (default 20, at most 100)")]
     max_communities: Option<usize>,
     #[schemars(description = "Hard cap on output tokens (default 900)")]
     token_budget: Option<usize>,
@@ -185,7 +188,9 @@ struct MapParams {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SliceParams {
-    #[schemars(description = "Symbol names, qualified names (Foo::bar), node ids or file paths")]
+    #[schemars(
+        description = "Symbol names, qualified names (Foo::bar), node ids or file paths, at most 32"
+    )]
     symbols: Vec<String>,
     #[schemars(description = "Hops from the symbols (default 2, at most 6)")]
     depth: Option<usize>,
@@ -285,6 +290,9 @@ impl RustiphyMcp {
         if seeds.is_empty() || seeds.iter().any(|s| s.trim().is_empty()) {
             return fail("name at least one symbol, and no empty ones".to_owned());
         }
+        if seeds.len() > MAX_SEEDS {
+            return fail(format!("name at most {MAX_SEEDS} symbols per call"));
+        }
         let s = self.read();
         let r = slice_subgraph(
             &s.graph,
@@ -326,7 +334,7 @@ impl RustiphyMcp {
             &s.graph,
             &s.summaries,
             &s.name,
-            p.max_communities.unwrap_or(20),
+            p.max_communities.unwrap_or(20).min(MAX_ROWS),
             budget(p.token_budget, 900),
         ))
     }
@@ -495,6 +503,9 @@ impl RustiphyMcp {
     ) -> Result<CallToolResult, McpError> {
         if p.query.trim().is_empty() {
             return fail("query is empty; use get_architecture_map for an overview".to_owned());
+        }
+        if p.query.len() > MAX_QUERY_BYTES {
+            return fail(format!("query is longer than {MAX_QUERY_BYTES} bytes"));
         }
         let s = self.read();
         ok(search_symbols(

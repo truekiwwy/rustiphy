@@ -71,9 +71,13 @@ fn forwarded(headers: &HeaderMap) -> Option<IpAddr> {
         let value = headers.get_all(name).iter().next_back()?;
         value.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()
     };
-    // `CF-Connecting-IP` comes second: a proxy other than Cloudflare passes on
-    // the one a client made up, but always adds its own `X-Forwarded-For`.
-    last("x-forwarded-for").or_else(|| last("cf-connecting-ip"))
+    // `CF-Connecting-IP` only counts without `X-Forwarded-For`: a proxy other
+    // than Cloudflare passes on the one a client made up.
+    if headers.contains_key("x-forwarded-for") {
+        last("x-forwarded-for")
+    } else {
+        last("cf-connecting-ip")
+    }
 }
 
 /// Limits, logs and hardens every request.
@@ -452,4 +456,29 @@ async fn billing(
         Ok(_) => {}
     }
     Ok(Json(json!({ "outcome": applied? })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_cannot_pick_its_own_address() {
+        let mut headers = HeaderMap::new();
+        let made_up = HeaderValue::from_static("198.51.100.7");
+        headers.insert("cf-connecting-ip", made_up.clone());
+        assert_eq!(forwarded(&headers), "198.51.100.7".parse().ok());
+        headers.insert("x-forwarded-for", HeaderValue::from_static("unknown"));
+        assert_eq!(forwarded(&headers), None);
+        headers.insert("x-forwarded-for", made_up);
+        headers.append("x-forwarded-for", HeaderValue::from_static("203.0.113.1"));
+        assert_eq!(forwarded(&headers), "203.0.113.1".parse().ok());
+
+        // Behind Cloudflare both arrive: the edge sets its own header and
+        // appends the same address to whatever list the client sent.
+        headers.insert("cf-connecting-ip", HeaderValue::from_static("203.0.113.9"));
+        let sent = HeaderValue::from_static("198.51.100.7, 203.0.113.9");
+        headers.insert("x-forwarded-for", sent);
+        assert_eq!(forwarded(&headers), "203.0.113.9".parse().ok());
+    }
 }

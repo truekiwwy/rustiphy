@@ -692,14 +692,17 @@ impl Store {
         )
     }
 
-    /// Creates a key and returns the only copy of its token.
+    /// Creates a key and returns the only copy of its token. `by` is the role
+    /// of who asks.
     pub fn create_key(
         &self,
         org: &str,
         actor: &str,
+        by: Role,
         grant: Grant,
         days: Option<u64>,
     ) -> Result<String, AppError> {
+        owner_holds_admin_keys(by, &grant)?;
         if grant.name.trim().is_empty() || grant.name.len() > 100 {
             return Err(AppError::invalid("name the key, in at most 100 characters"));
         }
@@ -731,9 +734,16 @@ impl Store {
     }
 
     /// Replaces a key by one with the same rights; the old token stops at once.
-    pub fn rotate_key(&self, org: &str, actor: &str, id: &str) -> Result<String, AppError> {
+    pub fn rotate_key(
+        &self,
+        org: &str,
+        actor: &str,
+        by: Role,
+        id: &str,
+    ) -> Result<String, AppError> {
         self.change(org, actor, "rotate API key", id, |tx, _| {
             let old = tx.key(org, id)?;
+            owner_holds_admin_keys(by, &old.grant)?;
             if !old.is_active() {
                 return Err(AppError::Conflict("this key has expired: create another"));
             }
@@ -992,6 +1002,17 @@ fn keep_an_owner(org: &Org) -> Result<(), AppError> {
     ))
 }
 
+/// An admin key is not tied to a member and outlives whoever made it: only
+/// owners get to hold its token.
+fn owner_holds_admin_keys(by: Role, grant: &Grant) -> Result<(), AppError> {
+    if by != Role::Owner && grant.permissions.contains(&Permission::Admin) {
+        return Err(AppError::Forbidden(
+            "only an owner creates or rotates admin keys",
+        ));
+    }
+    Ok(())
+}
+
 /// Refuses a scope naming something the organization does not have.
 fn check_scope(org: &Org, grant: &Grant) -> Result<(), AppError> {
     let Some(name) = &grant.workspace else {
@@ -1112,7 +1133,9 @@ mod tests {
                 others
             );
             assert_eq!(
-                fill(|_| s.create_key("acme", "t", read_all(), None).map(drop)),
+                fill(|_| s
+                    .create_key("acme", "t", Role::Owner, read_all(), None)
+                    .map(drop)),
                 others
             );
             assert_eq!(
@@ -1125,10 +1148,11 @@ mod tests {
             assert_eq!(s.keys("acme").unwrap().len(), others);
             // Rotating is not adding; a revoked key gives its place back.
             let id = s.keys("acme").unwrap()[0].id.clone();
-            s.rotate_key("acme", "t", &id).unwrap();
+            s.rotate_key("acme", "t", Role::Owner, &id).unwrap();
             let id = s.keys("acme").unwrap()[0].id.clone();
             s.revoke_key("acme", "t", &id).unwrap();
-            s.create_key("acme", "t", read_all(), None).unwrap();
+            s.create_key("acme", "t", Role::Owner, read_all(), None)
+                .unwrap();
             // A downgrade keeps the data and says what is over.
             s.check_within_plan(&found).unwrap();
             s.set_plan("acme", "t", Plan::Free, false).unwrap();
@@ -1151,7 +1175,7 @@ mod tests {
         s.add_repo(&repo("solo", "a"), "t", "u", "main").unwrap();
         let second = s.add_repo(&repo("solo", "b"), "t", "u", "main");
         assert!(matches!(second, Err(AppError::Quota(q)) if q.limit == 1));
-        let key = s.create_key("solo", "t", read_all(), None);
+        let key = s.create_key("solo", "t", Role::Owner, read_all(), None);
         assert!(matches!(key, Err(AppError::Quota(q)) if q.limit == 0));
 
         let (_dir, s) = store(Edition::SelfHostedUnlimited);
@@ -1160,7 +1184,8 @@ mod tests {
             let r = repo("solo", &format!("r{n}"));
             s.add_repo(&r, "t", "u", "main").unwrap();
         }
-        s.create_key("solo", "t", read_all(), None).unwrap();
+        s.create_key("solo", "t", Role::Owner, read_all(), None)
+            .unwrap();
     }
 
     #[test]
@@ -1168,7 +1193,9 @@ mod tests {
         let (dir, s) = store(Edition::Cloud);
         org(&s, "acme", Plan::Pro);
         org(&s, "globex", Plan::Pro);
-        let token = s.create_key("acme", "t", read_all(), Some(1)).unwrap();
+        let token = s
+            .create_key("acme", "t", Role::Owner, read_all(), Some(1))
+            .unwrap();
         let key = s.authenticate(&token).unwrap();
         assert_eq!(key.org, "acme");
         let secret = token.rsplit('_').next().unwrap();
@@ -1177,9 +1204,9 @@ mod tests {
 
         // Another organization cannot reach it.
         assert!(s.revoke_key("globex", "t", &key.id).is_err());
-        assert!(s.rotate_key("globex", "t", &key.id).is_err());
+        assert!(s.rotate_key("globex", "t", Role::Owner, &key.id).is_err());
 
-        let rotated = s.rotate_key("acme", "t", &key.id).unwrap();
+        let rotated = s.rotate_key("acme", "t", Role::Owner, &key.id).unwrap();
         assert!(s.authenticate(&token).is_err());
         let key = s.authenticate(&rotated).unwrap();
         let expired = ApiKey {
@@ -1215,8 +1242,21 @@ mod tests {
             permissions: [Permission::Admin].into(),
             ..scoped.clone()
         };
-        assert!(s.create_key("acme", "t", admin, None).is_err());
-        let token = s.create_key("acme", "t", scoped, None).unwrap();
+        assert!(s.create_key("acme", "t", Role::Owner, admin, None).is_err());
+        // Admin keys outlive their author: an admin member gets none.
+        let unscoped = Grant {
+            permissions: [Permission::Admin].into(),
+            ..read_all()
+        };
+        let by_admin = s.create_key("acme", "t", Role::Admin, unscoped.clone(), None);
+        assert!(matches!(by_admin, Err(AppError::Forbidden(_))));
+        let owned = s.create_key("acme", "t", Role::Owner, unscoped, None);
+        let id = s.authenticate(&owned.unwrap()).unwrap().id;
+        let rotated = s.rotate_key("acme", "t", Role::Admin, &id);
+        assert!(matches!(rotated, Err(AppError::Forbidden(_))));
+        let token = s
+            .create_key("acme", "t", Role::Owner, scoped, None)
+            .unwrap();
         let sees = |repo| s.authenticate(&token).unwrap().sees("main", repo);
         assert!(sees("api") && !sees("web"));
         s.remove_repo(&r, "t").unwrap();
