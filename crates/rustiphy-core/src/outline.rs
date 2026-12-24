@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use crate::extract::{FileFacts, RawRef, RefSource, hash, join, module_name, signature};
 use crate::lang::{Engine, Lang};
-use crate::model::{EdgeKind, Node, NodeKind};
+use crate::model::{EdgeKind, Node, NodeKind, file_id};
 
 /// Prefix of [`RawRef::module`] for an import that names a file:
 /// `file:/src/a.h` is exactly that file, `file:util/a.h` a file next to the
@@ -272,7 +272,7 @@ pub(crate) fn assemble(
             qualified.push(name);
             continue;
         };
-        let mut id = format!("{path}#{name}");
+        let mut id = format!("{}#{name}", file_id(path));
         let count = seen.entry(id.clone()).or_insert(0);
         *count += 1;
         if *count > 1 {
@@ -330,7 +330,7 @@ pub(crate) fn assemble(
 
 pub(crate) fn file_node(path: &str, src: &str) -> Node {
     Node {
-        id: path.to_owned(),
+        id: file_id(path),
         kind: NodeKind::File,
         name: module_name(path),
         qualified_name: path.to_owned(),

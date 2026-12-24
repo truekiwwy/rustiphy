@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::graph::CodeGraph;
 use crate::lang::LanguageRegistry;
-use crate::model::{EdgeKind, Node};
+use crate::model::{EdgeKind, Node, file_id};
 use crate::scan::{self, Stamp, relative};
 use crate::storage::{GraphStore, META, decode, encode};
 use crate::sync::{SyncReport, reconcile, sync_paths};
@@ -222,15 +222,22 @@ pub fn global_path(repo: &str, path: &str) -> String {
     format!("{repo}:{path}")
 }
 
+/// Id of a file in a joined graph: [`global_path`] with `%` and `:` escaped in
+/// the path, so `::` can only separate a file from its symbol.
+pub(crate) fn global_file_id(repo: &str, path: &str) -> String {
+    let escaped = path.replace('%', "%25").replace(':', "%3A");
+    format!("{repo}:{escaped}")
+}
+
 /// `repo:path` for a file, `repo:path::symbol` for what it holds.
 pub fn global_id(repo: &str, node: &Node) -> String {
-    let file = global_path(repo, &node.path);
+    let file = global_file_id(repo, &node.path);
     match node
         .id
-        .strip_prefix(&node.path)
+        .strip_prefix(&file_id(&node.path))
         .and_then(|s| s.strip_prefix('#'))
     {
-        Some(symbol) => format!("{}::{symbol}", link::id_path(&file)),
+        Some(symbol) => format!("{file}::{symbol}"),
         None => file,
     }
 }

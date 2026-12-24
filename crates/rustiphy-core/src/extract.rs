@@ -9,7 +9,7 @@ use tree_sitter::Node as Ts;
 use crate::imports::{self, Bindings, Export, Imports};
 use crate::jsconfig::JsAliases;
 use crate::lang::{Engine, Lang, LanguageRegistry};
-use crate::model::{EdgeKind, Node, NodeKind};
+use crate::model::{EdgeKind, Node, NodeKind, file_id};
 use crate::outline::{self, Outline, Parsed, Tree};
 use crate::scan::Stamp;
 use crate::values::{Frame, Values, is_constant_name};
@@ -234,7 +234,7 @@ pub(crate) fn extract_with(
                     kind
                 };
                 let qualified = join(&parent.prefix, sep, &name);
-                let mut id = format!("{path}#{qualified}");
+                let mut id = format!("{}#{qualified}", file_id(path));
                 let count = seen.entry(id.clone()).or_insert(0);
                 *count += 1;
                 if *count > 1 {

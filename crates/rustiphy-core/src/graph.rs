@@ -2138,4 +2138,21 @@ mod tests {
         };
         assert_eq!(dump(&build(&[a, b])), dump(&build(&[b, a])));
     }
+
+    /// A file named like a symbol of another file used to share its id, which
+    /// dropped one node from `ids` and made the community pass index out of
+    /// bounds. `build` cannot take this file: its extension is not a language.
+    #[test]
+    fn file_named_like_a_symbol_keeps_its_own_id() {
+        let facts: Vec<FileFacts> = [("x.rs", "pub fn y() {}\n"), ("x.rs#y", "")]
+            .iter()
+            .map(|(p, s)| extract(p, Lang::RUST, s).unwrap())
+            .collect();
+        let g = CodeGraph::build(&facts);
+        assert_eq!(g.nodes_by_id().count(), g.graph().node_count());
+        let symbol = g.index_of("x.rs#y").unwrap();
+        assert_eq!(g.graph()[symbol].kind, crate::model::NodeKind::Function);
+        let file = g.index_of("x.rs%23y").unwrap();
+        assert_eq!(g.graph()[file].kind, crate::model::NodeKind::File);
+    }
 }

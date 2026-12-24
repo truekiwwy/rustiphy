@@ -644,3 +644,22 @@ fn a_restricted_graph_holds_nothing_of_the_other_repositories() {
     let every: BTreeSet<String> = ws.repos.iter().map(|r| r.id.clone()).collect();
     assert_eq!(dump(&restrict(&full, &every)), dump(&full));
 }
+
+/// `util::helper.rs` is a file, and `helper` a function of `util.rs`. Both used
+/// to get the id `one:src/util.rs::helper`. `:` is not allowed in Windows names.
+#[cfg(unix)]
+#[test]
+fn file_named_like_a_symbol_of_another_file_keeps_its_own_id() {
+    let dir = workspace(&[
+        ("one/src/util.rs", "pub fn helper() {}\n"),
+        ("one/src/util::helper.rs", ""),
+    ]);
+    let ws = open(dir.path());
+    let own: usize = ws.repos.iter().map(|r| r.graph.graph().node_count()).sum();
+    let joined = ws.federate().graph;
+    assert_eq!(joined.nodes_by_id().count(), own, "one id per node");
+    let symbol = joined.index_of("one:src/util.rs::helper").unwrap();
+    assert_eq!(joined.graph()[symbol].kind, NodeKind::Function);
+    let file = joined.index_of("one:src/util%3Ahelper.rs").unwrap();
+    assert_eq!(joined.graph()[file].kind, NodeKind::File);
+}

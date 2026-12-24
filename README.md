@@ -354,7 +354,7 @@ path = "../web"
 ```
 
 - `rustiphy mcp` started in the workspace folder, or in a repository that a workspace file in a parent folder lists, serves the whole workspace. Any other repository behaves as before.
-- Ids: files are `repo:path`, symbols `repo:path::symbol`, routes `repo:path::GET /users/{id}`. A single repository keeps `path#symbol`.
+- Ids: files are `repo:path`, symbols `repo:path::symbol`, routes `repo:path::GET /users/{id}`. A single repository keeps `path#symbol`. Ids escape the path so that no two nodes share one: in a single repository `%` and `#` in the path become `%25` and `%23`, and in a workspace `%` and `:` become `%25` and `%3A`. A file named like a symbol, such as `x.rs#y`, therefore keeps its own id.
 - Each repository keeps its own `.rustiphy/index.redb`. Facts and links live in `.rustiphy-workspace/links.redb` beside the workspace file. Consider adding `.rustiphy-workspace/` to `.gitignore`.
 
 | Link kind | What it connects |

@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::facts::{DYNAMIC, Facts, HttpCall, Reference, Route, Router};
 use super::http::join;
 use super::manifest::{Dependency, Ecosystem, Manifest};
-use super::{Repo, global_id, global_path};
+use super::{Repo, global_file_id, global_id, global_path};
 use crate::graph::CodeGraph;
 use crate::imports::{DEFAULT, STAR, is_module, strip_index};
 use crate::lang::Lang;
-use crate::model::{EdgeKind, Node, NodeKind};
+use crate::model::{EdgeKind, Node, NodeKind, file_id};
 use crate::outline::{PACKAGE, file_node, join_path};
 
 /// A node the local indexes do not hold: a route, an operation, a manifest.
@@ -184,13 +184,13 @@ impl<'r> Linker<'r> {
     /// The file node of `rel`, made up when the index leaves the file out.
     fn file(&mut self, repo: usize, rel: &str) -> String {
         let r = &self.repos[repo];
-        let id = global_path(&r.id, rel);
+        let id = global_file_id(&r.id, rel);
         if !r.graph.has_file(rel) && !self.out.extras.contains_key(&id) {
             let node = Node {
                 id: id.clone(),
                 name: rel.rsplit('/').next().unwrap_or(rel).to_owned(),
                 qualified_name: id.clone(),
-                path: id.clone(),
+                path: global_path(&r.id, rel),
                 end_line: r.facts.get(rel).map_or(1, |rec| rec.lines),
                 ..file_node(rel, "")
             };
@@ -225,11 +225,11 @@ impl<'r> Linker<'r> {
         handler: Option<String>,
     ) -> String {
         let parent = self.file(repo, rel);
-        let base = format!("{}::{qualified}", id_path(&parent));
+        let base = format!("{parent}::{qualified}");
         let mut id = base.clone();
         let mut n = 1;
         // With `lang-config` the index holds the top-level keys of these files.
-        let local = format!("{rel}#{qualified}");
+        let local = format!("{}#{qualified}", file_id(rel));
         let indexed = self.repos[repo].graph.index_of(&local).is_some();
         while self.out.extras.contains_key(&id) || n == 1 && indexed {
             n += 1;
@@ -729,7 +729,7 @@ impl<'r> Linker<'r> {
                     Some([(to, spec)]) if *to != repo => {
                         let to = format!(
                             "{}::{}",
-                            id_path(&global_path(&self.repos[*to].id, spec)),
+                            global_file_id(&self.repos[*to].id, spec),
                             used.name
                         );
                         if let Some(from) = self.at(repo, rel, used.line) {
@@ -969,12 +969,6 @@ impl<'r> Linker<'r> {
             }
         }
     }
-}
-
-/// A global file id as the start of a symbol id: `::` separates the two, so it
-/// cannot appear in the path.
-pub(super) fn id_path(path: &str) -> String {
-    path.replace("::", "%3A%3A")
 }
 
 fn directory(rel: &str) -> &str {

@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, HashMap};
 use petgraph::Direction;
 use petgraph::stable_graph::NodeIndex;
 use petgraph::visit::EdgeRef;
+use rustiphy_core::model::file_id;
 use rustiphy_core::{CodeGraph, EdgeKind, Node, NodeKind};
 
 use crate::tokens::count_tokens;
@@ -101,7 +102,7 @@ pub fn community_labels(g: &CodeGraph) -> HashMap<u32, String> {
     let mut counts: HashMap<u32, BTreeMap<&str, usize>> = HashMap::new();
     for (&ix, &c) in g.communities() {
         let module = g
-            .index_of(&graph[ix].path)
+            .index_of(&file_id(&graph[ix].path))
             .map_or(graph[ix].path.as_str(), |f| graph[f].name.as_str());
         *counts.entry(c).or_default().entry(module).or_default() += 1;
     }

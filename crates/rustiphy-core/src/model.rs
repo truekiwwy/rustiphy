@@ -81,8 +81,15 @@ impl EdgeKind {
     }
 }
 
-/// A graph node. `id` is stable across rebuilds: `path` for files,
-/// `path#qualified_name` for symbols, with a `~n` suffix on duplicates.
+/// Id prefix of a root-relative path: `%` and `#` are escaped, so `#` can only
+/// separate a file from its symbols and two paths never share an id.
+pub fn file_id(path: &str) -> String {
+    path.replace('%', "%25").replace('#', "%23")
+}
+
+/// A graph node. `id` is stable across rebuilds: [`file_id`] of `path` for
+/// files, `file_id(path)#qualified_name` for symbols, with a `~n` suffix on
+/// duplicates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub id: String,

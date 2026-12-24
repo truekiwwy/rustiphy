@@ -19,10 +19,15 @@ pub fn detect(g: &CodeGraph) -> HashMap<NodeIndex, u32> {
     for (i, n) in order.iter().enumerate() {
         pos[n.index()] = i;
     }
+    // An endpoint outside `order` has no position: such an edge is left out
+    // rather than indexed with `usize::MAX`.
     let mut edges: Vec<(usize, usize, f64)> = graph
         .edge_references()
         .filter(|e| e.source() != e.target())
-        .map(|e| (pos[e.source().index()], pos[e.target().index()], 1.0))
+        .filter_map(|e| {
+            let (a, b) = (pos[e.source().index()], pos[e.target().index()]);
+            (a != usize::MAX && b != usize::MAX).then_some((a, b, 1.0))
+        })
         .collect();
     edges.sort_unstable_by_key(|&(a, b, _)| (a, b));
     let labels = louvain(order.len(), &edges);

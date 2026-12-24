@@ -17,6 +17,7 @@ use rustiphy_compact::map::{SearchFilter, architecture_map, search_symbols};
 use rustiphy_compact::{
     SliceQuery, TraversalDirection, skeletonize_with, slice_subgraph, truncate_to_budget,
 };
+use rustiphy_core::model::file_id;
 use rustiphy_core::scan::read_source;
 use rustiphy_core::workspace::{global_id, restrict};
 use rustiphy_core::{CodeGraph, LanguageRegistry, Node, Workspace};
@@ -117,7 +118,7 @@ impl View {
             .filter_map(|name| Some(resolve_symbol(&self.graph, name).ok()?.path))
             .collect();
         let lines = |path: &String| {
-            let ix = self.graph.index_of(path)?;
+            let ix = self.graph.index_of(&file_id(path))?;
             Some(u64::from(self.graph.graph()[ix].end_line))
         };
         files.iter().filter_map(lines).sum::<u64>() * TOKENS_PER_LINE
