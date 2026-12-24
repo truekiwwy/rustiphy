@@ -318,7 +318,7 @@ Patterns are linear time regular expressions (no lookaround) where `^` and `$` m
 - Text analysis links calls within one file only, and only when written `name(...)`: languages that call without parentheses (Haskell, OCaml, Clojure, PowerShell, Batch, Nix) get few or no call edges.
 - C and C++ prototypes are not indexed, and heavy macros can hide a definition. Kotlin types whose whole body sits on one line may be missed by the grammar.
 - C# properties and fields, CSS selectors and Terraform references are left out on purpose.
-- Binary files, files that are not UTF-8 (text analysis only), generated files, lockfiles, minified bundles, and `vendor`, `build`, `out`, `obj`, `Pods` directories (outside the five dedicated languages) are skipped.
+- Binary files, files that are not UTF-8 (text analysis only), files whose names are not UTF-8, generated files, lockfiles, minified bundles, and `vendor`, `build`, `out`, `obj`, `Pods` directories (outside the five dedicated languages) are skipped.
 - SCSS goes through text analysis: its grammar crate does not compile with MSVC. Grammars cannot be loaded at run time: that needs `unsafe` dynamic libraries, which this workspace forbids.
 - Each Git worktree builds its own index and answers for its own branch. Worktrees in a hidden or ignored folder are skipped by the parent. A worktree in a visible folder that is not ignored is indexed twice by the parent: add it to `.gitignore` or `.ignore`.
 

@@ -524,6 +524,19 @@ fn a_repository_declares_its_own_language() {
 }
 
 #[test]
+fn a_custom_language_skips_vendor_and_build_like_a_built_in_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "rustiphy.toml", ZORG);
+    write(root, "main.zorg", "rite run()\nfin\n");
+    write(root, "vendor/lib/parser.zorg", "rite parse()\nfin\n");
+    write(root, "build/gen.zorg", "rite gen()\nfin\n");
+    let g = cold(root);
+    assert_eq!(g.files().collect::<Vec<_>>(), ["main.zorg"]);
+    assert!(g.index_of("vendor/lib/parser.zorg#parse").is_none());
+}
+
+#[test]
 fn a_custom_language_can_replace_a_built_in_extension() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

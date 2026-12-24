@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::extract::FileFacts;
 use crate::jsconfig::JsAliases;
-use crate::lang::{Engine, Lang, LanguageRegistry};
+use crate::lang::{Engine, LanguageRegistry};
 
 /// Files above this size are skipped: almost always generated or minified.
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -199,7 +199,10 @@ pub fn source_files(
             continue;
         }
         let rel = relative(root, entry.path());
-        if !is_excluded(&rel) && registry.is_candidate(&rel) {
+        if is_utf8_below(root, entry.path())
+            && !is_excluded(&rel)
+            && registry.is_candidate(&rel)
+        {
             found.push(SourceFile {
                 rel,
                 abs: entry.into_path(),
@@ -263,10 +266,9 @@ fn walker(root: &Path, only: Option<String>) -> Walk {
         .build()
 }
 
-fn is_minified(abs: &Path, bytes: &[u8]) -> bool {
-    let formatted = Lang::from_path(abs).is_some_and(|l| l.is_core() && l != Lang::JAVASCRIPT);
-    !formatted
-        && bytes.len() >= MINIFIED_MIN_BYTES
+/// Minified bundles are skipped in every language, as the README states.
+fn is_minified(bytes: &[u8]) -> bool {
+    bytes.len() >= MINIFIED_MIN_BYTES
         && bytes.len() / bytes.split(|&b| b == b'\n').count() >= MINIFIED_AVG_LINE
 }
 
@@ -311,7 +313,7 @@ pub(crate) fn read_text(abs: &Path) -> Result<Text, CoreError> {
             path: abs.to_path_buf(),
         });
     }
-    if is_minified(abs, &bytes) {
+    if is_minified(&bytes) {
         return Err(CoreError::Minified {
             path: abs.to_path_buf(),
         });
@@ -341,7 +343,7 @@ pub(crate) fn facts_of(
     if text.lossy && registry.engine(lang) != Engine::TreeSitter {
         return Err(CoreError::Binary { path: path() });
     }
-    if !lang.is_core() && is_generated(&text.src) {
+    if is_generated(&text.src) {
         return Err(CoreError::Generated { path: path() });
     }
     let facts = registry
@@ -351,6 +353,15 @@ pub(crate) fn facts_of(
         return Err(CoreError::Unrecognized { path: path() });
     }
     Ok(facts)
+}
+
+/// Whether every component of `path` below `root` is valid UTF-8. [`relative`]
+/// replaces other bytes, so such a file could not be found again by its path.
+fn is_utf8_below(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .all(|c| c.as_os_str().to_str().is_some())
 }
 
 /// Root-relative path with `/` separators on every platform.

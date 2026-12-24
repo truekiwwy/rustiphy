@@ -212,7 +212,7 @@ impl LanguageRegistry {
     pub fn is_candidate(&self, rel: &str) -> bool {
         let file = file_name(rel);
         if self.custom.iter().any(|c| c.claims(file)) {
-            return true;
+            return !is_foreign_or_built(rel);
         }
         match by_name(file) {
             Some(lang) if lang.is_core() => true,
