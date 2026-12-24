@@ -1,9 +1,11 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use petgraph::visit::{EdgeRef, IntoEdgeReferences};
-use rustiphy_core::{CodeGraph, CoreError, EdgeId, GraphStore, Node, reconcile, scan, sync_paths};
+use rustiphy_core::{
+    CodeGraph, CoreError, EdgeId, GraphStore, LanguageRegistry, Node, reconcile, scan, sync_paths,
+};
 
 type Snapshot = (Vec<Node>, Vec<EdgeId>, Vec<(String, u32)>);
 
@@ -584,4 +586,69 @@ fn second_handle_reads_and_follows_the_writer() {
     drop(writer);
     let next = GraphStore::open_or_create(&GraphStore::default_path(root)).unwrap();
     assert!(next.is_writable());
+}
+
+#[test]
+fn tsconfig_alias_added_later_reaches_files_that_did_not_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "src/app/db.ts", "export function save() {}\n");
+    write(
+        root,
+        "src/page.ts",
+        "import { save } from \"@app/db\";\nexport function run() { save(); }\n",
+    );
+    let mut g = cold(root);
+    assert!(!has_edge(&g, "src/page.ts#run", "src/app/db.ts#save"));
+    let mut store = GraphStore::open_or_create(&GraphStore::default_path(root)).unwrap();
+    store.save_full_graph(&g, root).unwrap();
+    let before = g.registry().fingerprint().to_owned();
+
+    // Only the config changes; page.ts keeps its stamp and content.
+    write(
+        root,
+        "tsconfig.json",
+        r#"{"compilerOptions": {"paths": {"@app/*": ["src/app/*"]}}}"#,
+    );
+    let report = reconcile(&mut g, Some(&store), root).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_ne!(g.registry().fingerprint(), before);
+    assert_eq!(snapshot(&g), snapshot(&cold(root)));
+    assert!(has_edge(&g, "src/page.ts#run", "src/app/db.ts#save"));
+}
+
+const ZORG_CONFIG: &str = r##"
+[[language]]
+id = "zorg"
+extensions = ["zorg"]
+blocks = "end_keyword"
+end_keyword = "fin"
+
+[language.definitions]
+function = ['^\s*rite (?P<name>\w+)']
+"##;
+
+#[test]
+fn ignore_and_config_changes_in_one_batch_both_apply() {
+    for order in [[".gitignore", "rustiphy.toml"], ["rustiphy.toml", ".gitignore"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "main.zorg", "rite launch()\nfin\n");
+        write(root, "a.rs", "pub fn a() {}\n");
+        let mut g = cold(root);
+        assert!(g.index_of("main.zorg#launch").is_none());
+
+        write(root, ".gitignore", "ignored/\n");
+        write(root, "rustiphy.toml", ZORG_CONFIG);
+        let paths: Vec<PathBuf> = order.iter().map(|rel| root.join(rel)).collect();
+        sync_paths(&mut g, None, root, paths.iter().map(PathBuf::as_path)).unwrap();
+
+        assert_eq!(
+            g.registry().fingerprint(),
+            LanguageRegistry::load(root).unwrap().fingerprint(),
+            "{order:?}"
+        );
+        assert!(g.index_of("main.zorg#launch").is_some(), "{order:?}");
+        assert_eq!(snapshot(&g), snapshot(&cold(root)), "{order:?}");
+    }
 }

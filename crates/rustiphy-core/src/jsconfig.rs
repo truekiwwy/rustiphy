@@ -9,6 +9,24 @@ use crate::imports::strip_index;
 
 const JS_EXTENSIONS: &[&str] = &[".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"];
 
+/// Root-level files that [`JsAliases::load`] reads, in the order it tries them.
+pub(crate) const ALIAS_FILES: [&str; 2] = ["tsconfig.json", "jsconfig.json"];
+
+/// Hash of the alias files present at `root`, or `None` when there are none.
+/// Both files count: an unparsable `tsconfig.json` falls back to `jsconfig.json`.
+pub(crate) fn aliases_hash(root: &Path) -> Option<String> {
+    let mut text = String::new();
+    for name in ALIAS_FILES {
+        if let Ok(src) = fs::read_to_string(root.join(name)) {
+            text.push_str(name);
+            text.push('\n');
+            text.push_str(&src);
+            text.push('\0');
+        }
+    }
+    (!text.is_empty()).then(|| crate::extract::hash(&text))
+}
+
 /// `compilerOptions.paths` and `baseUrl` of the repository root config.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct JsAliases {
@@ -18,7 +36,7 @@ pub(crate) struct JsAliases {
 
 impl JsAliases {
     pub(crate) fn load(root: &Path) -> Self {
-        for name in ["tsconfig.json", "jsconfig.json"] {
+        for name in ALIAS_FILES {
             let Ok(text) = fs::read_to_string(root.join(name)) else {
                 continue;
             };

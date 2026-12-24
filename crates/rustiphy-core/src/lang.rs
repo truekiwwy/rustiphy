@@ -174,18 +174,22 @@ impl LanguageRegistry {
     /// Built-in languages only.
     pub fn builtin() -> Arc<Self> {
         static BUILTIN: OnceLock<Arc<LanguageRegistry>> = OnceLock::new();
-        Arc::clone(BUILTIN.get_or_init(|| Arc::new(Self::with(Vec::new(), ""))))
+        Arc::clone(BUILTIN.get_or_init(|| Arc::new(Self::with(Vec::new(), "", None))))
     }
 
-    /// Built-in languages plus those of `<root>/rustiphy.toml`, if any.
+    /// Built-in languages plus those of `<root>/rustiphy.toml`, if any. Path
+    /// aliases from `tsconfig.json` or `jsconfig.json` are part of the
+    /// fingerprint, since they decide which imports resolve.
     pub fn load(root: &Path) -> Result<Arc<Self>, CoreError> {
+        let aliases = crate::jsconfig::aliases_hash(root);
         Ok(match config::read(root)? {
-            Some((custom, text)) => Arc::new(Self::with(custom, &text)),
-            None => Self::builtin(),
+            Some((custom, text)) => Arc::new(Self::with(custom, &text, aliases)),
+            None if aliases.is_none() => Self::builtin(),
+            None => Arc::new(Self::with(Vec::new(), "", aliases)),
         })
     }
 
-    fn with(custom: Vec<CustomLanguage>, config: &str) -> Self {
+    fn with(custom: Vec<CustomLanguage>, config: &str, aliases: Option<String>) -> Self {
         let grammars: Vec<&str> = LANGUAGES
             .iter()
             .filter(|s| s.grammar.is_some())
@@ -196,14 +200,20 @@ impl LanguageRegistry {
         } else {
             crate::extract::hash(config)
         };
+        let mut fingerprint = format!("{};{config}", grammars.join(","));
+        if let Some(aliases) = aliases {
+            fingerprint.push_str(";aliases:");
+            fingerprint.push_str(&aliases);
+        }
         Self {
             custom,
-            fingerprint: format!("{};{config}", grammars.join(",")),
+            fingerprint,
         }
     }
 
     /// Changes whenever the same files could yield other symbols: another
-    /// `rustiphy.toml`, or a binary built with other grammars.
+    /// `rustiphy.toml` or alias config (`tsconfig.json`, `jsconfig.json`), or a
+    /// binary built with other grammars.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }

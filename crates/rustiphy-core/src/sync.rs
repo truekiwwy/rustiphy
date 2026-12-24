@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::CoreError;
 use crate::graph::{CodeGraph, UpdateStats};
-use crate::jsconfig::JsAliases;
+use crate::jsconfig::{ALIAS_FILES, JsAliases};
 use crate::lang::LanguageRegistry;
 use crate::scan::{is_excluded, relative, scan, source_files};
 use crate::storage::GraphStore;
@@ -105,6 +105,10 @@ pub fn sync_paths<'a>(
     let mut targets = BTreeMap::new();
     // One walk serves every directory of the batch.
     let mut listed: Option<Vec<String>> = None;
+    // Config and ignore changes take effect after the whole batch is read, so
+    // no event in it can hide another.
+    let mut reconfigure = false;
+    let mut reignore = false;
     for abs in paths {
         if !abs.starts_with(root) {
             continue;
@@ -114,13 +118,14 @@ pub fn sync_paths<'a>(
         if rel.is_empty() || is_excluded(&rel) {
             continue;
         }
-        if rel == crate::config::FILE_NAME {
-            return reconcile(graph, store, root);
+        if rel == crate::config::FILE_NAME || ALIAS_FILES.contains(&rel.as_str()) {
+            reconfigure = true;
+            continue;
         }
         if matches!(rel.rsplit('/').next(), Some(".gitignore" | ".ignore")) {
             // New ignore rules can add or drop any file.
-            targets = all_targets(graph, root)?;
-            break;
+            reignore = true;
+            continue;
         }
         let prefix = format!("{rel}/");
         if abs.is_dir() {
@@ -148,6 +153,14 @@ pub fn sync_paths<'a>(
         } else if graph.registry.is_candidate(&rel) {
             targets.insert(rel, true);
         }
+    }
+    // A reconcile reloads the languages and aliases and checks every file, so
+    // it covers the rest of the batch too.
+    if reconfigure {
+        return reconcile(graph, store, root);
+    }
+    if reignore {
+        targets = all_targets(graph, root)?;
     }
     sync_batch(graph, store, root, targets)
 }
