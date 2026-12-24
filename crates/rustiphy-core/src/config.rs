@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::error::CoreError;
 use crate::heuristic::{Blocks, Rule, Rules, compile};
-use crate::lang::{Lang, name_matches};
+use crate::lang::{Lang, name_matches, unversioned};
 use crate::model::NodeKind;
 
 pub const FILE_NAME: &str = "rustiphy.toml";
@@ -127,6 +127,9 @@ fn build(d: Declared) -> Result<CustomLanguage, String> {
     if d.extensions.is_empty() && d.filenames.is_empty() && d.shebangs.is_empty() {
         return Err("needs extensions, filenames or shebangs".to_owned());
     }
+    if d.shebangs.iter().any(|s| unversioned(s).is_empty()) {
+        return Err("shebangs must name an interpreter, not only a version".to_owned());
+    }
     let delimiters = d.line_comments.iter().chain(&d.strings);
     let pairs = d.block_comments.iter().flat_map(|(a, b)| [a, b]);
     if delimiters.chain(pairs).any(String::is_empty) {
@@ -160,7 +163,7 @@ fn build(d: Declared) -> Result<CustomLanguage, String> {
             .map(|e| e.trim_start_matches('.').to_owned())
             .collect(),
         filenames: d.filenames,
-        shebangs: d.shebangs,
+        shebangs: d.shebangs.iter().map(|s| unversioned(s).to_owned()).collect(),
         rules: Rules {
             rules,
             imports,
@@ -228,6 +231,15 @@ mod tests {
         assert!(error("id = \"x\"\nextensions = [\"x\"]\nblocks = \"curly\"").contains("curly"));
         let twice = format!("[[language]]\n{base}[[language]]\n{base}");
         assert!(parse(&twice).unwrap_err().contains("twice"));
+    }
+
+    #[test]
+    fn shebangs_are_stored_as_the_detector_reads_them() {
+        let text = "[[language]]\nid = \"t\"\nshebangs = [\"lua5\", \"tcl8.6\"]\nblocks = \"line\"";
+        let l = &parse(text).unwrap()[0];
+        assert_eq!(l.shebangs, ["lua", "tcl"]);
+        let e = error("id = \"x\"\nshebangs = [\"5.4\"]\nblocks = \"line\"");
+        assert!(e.contains("shebangs"), "{e}");
     }
 
     #[test]

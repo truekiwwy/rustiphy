@@ -507,14 +507,13 @@ fn disambiguate(lang: Lang, file: &str, src: &str) -> Lang {
             "virtual ",
             "__device__ ",
             "__forceinline__ ",
-        ]) || ["std::", "static_cast<", "reinterpret_cast<", "nullptr"]
-            .iter()
-            .any(|s| src.contains(s)) =>
+        ]) || has_cpp_token(src) =>
         {
             "cpp"
         }
         "m" if !line(&["@", "#import", "#include", "//"]) => "matlab",
         "pl" if line(&[":-"]) => "prolog",
+        "pl" if !line(&["sub ", "use "]) && prolog_line(src) => "prolog",
         "fs" if line(&["#version", "void main", "uniform ", "precision "]) => "glsl",
         "v" if line(&[
             "Theorem ",
@@ -537,6 +536,83 @@ fn disambiguate(lang: Lang, file: &str, src: &str) -> Lang {
     Lang::named(id)
 }
 
+/// Whether a line opens with a Prolog clause (`parent(tom, bob).`) or a `%`
+/// comment. Perl's `%hash` has no space after its sigil, so it does not count.
+fn prolog_line(src: &str) -> bool {
+    src.lines().map(str::trim_start).any(|l| {
+        if let Some(rest) = l.strip_prefix('%') {
+            return rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.starts_with('%');
+        }
+        let head = l.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        l.starts_with(|c: char| c.is_ascii_lowercase())
+            && head.starts_with('(')
+            && (l.trim_end().ends_with('.') || l.contains(":-"))
+    })
+}
+
+/// Whether the code of `src` spells a C++-only construct. Comments and literals
+/// do not count, so a C header may mention `nullptr` in its documentation.
+fn has_cpp_token(src: &str) -> bool {
+    let code = code_text(src);
+    ["std::", "static_cast<", "reinterpret_cast<", "nullptr"]
+        .iter()
+        .any(|s| code.contains(s))
+}
+
+/// `src` with comments and string or character literals blanked out. Newlines
+/// are kept so that the result keeps its line structure.
+fn code_text(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'/') => {
+                while chars.next_if(|&n| n != '\n').is_some() {}
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = '\0';
+                for n in chars.by_ref() {
+                    if prev == '*' && n == '/' {
+                        break;
+                    }
+                    if n == '\n' {
+                        out.push('\n');
+                    }
+                    prev = n;
+                }
+                out.push(' ');
+            }
+            '"' | '\'' => {
+                while let Some(n) = chars.next() {
+                    match n {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '\n' => {
+                            out.push('\n');
+                            break;
+                        }
+                        _ if n == c => break,
+                        _ => {}
+                    }
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Interpreter named by a program word, without its version: `lua5.4` is `lua`.
+/// Configured shebangs go through the same step, so both sides compare equal.
+pub(crate) fn unversioned(program: &str) -> &str {
+    program.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+}
+
 /// Program named by a `#!` line: `python` for `#!/usr/bin/env -S python3.12 -u`.
 fn interpreter(src: &str) -> Option<&str> {
     let line = src.strip_prefix("#!")?.lines().next()?;
@@ -544,7 +620,7 @@ fn interpreter(src: &str) -> Option<&str> {
         .split_whitespace()
         .map(|w| w.rsplit('/').next().unwrap_or(w))
         .find(|w| *w != "env" && !w.starts_with('-') && !w.contains('='))?;
-    Some(program.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
+    Some(unversioned(program))
 }
 
 #[cfg(test)]
@@ -626,6 +702,24 @@ mod tests {
         );
         assert_eq!(detect("a.pl", "sub f { 1 }\n"), Some("perl"));
         assert_eq!(detect("a.pl", ":- module(a, []).\n"), Some("prolog"));
+        assert_eq!(detect("a.pl", "parent(tom, bob).\n"), Some("prolog"));
+        assert_eq!(
+            detect("a.pl", "grandparent(X, Z) :- parent(X, Y), parent(Y, Z).\n"),
+            Some("prolog")
+        );
+        assert_eq!(detect("a.pl", "% facts\nparent(a).\n"), Some("prolog"));
+        assert_eq!(detect("a.pl", "use strict;\nfoo(1).\n"), Some("perl"));
+        assert_eq!(detect("a.pl", "%hash = (a => 1);\n"), Some("perl"));
+        assert_eq!(detect("a.h", "/* nullptr */\nint f(void);\n"), Some("c"));
+        assert_eq!(detect("a.h", "int f(std::string s);\n"), Some("cpp"));
+        assert_eq!(detect("a.h", "// std::\n\"nullptr\"\nint g(void);\n"), Some("c"));
+    }
+
+    #[test]
+    fn shebang_versions_do_not_change_the_interpreter() {
+        assert_eq!(interpreter("#!/usr/bin/lua5.4\n"), Some("lua"));
+        assert_eq!(unversioned("lua5"), "lua");
+        assert_eq!(unversioned("tcl8.6"), "tcl");
     }
 
     #[test]
