@@ -125,8 +125,9 @@ pub(crate) fn nodes_header(with_summary: bool) -> &'static str {
 }
 
 pub(crate) fn community_line(alias: usize, label: &str, summary: Option<&str>) -> String {
+    let label = escape(label);
     match summary {
-        Some(sum) => format!("c{alias}: {label} | {sum}"),
+        Some(sum) => format!("c{alias}: {label} | {}", escape(sum)),
         None => format!("c{alias}: {label}"),
     }
 }
@@ -143,7 +144,7 @@ pub(crate) fn node_line(
     let mut line = format!(
         "n{alias}|{}|c{comm_alias}|{}:{}-{}|{}",
         kind_label(n.kind),
-        n.path,
+        escape(&n.path),
         n.start_line,
         n.end_line,
         escape(&signature(n))
@@ -197,9 +198,23 @@ pub(crate) fn compact_node_line(
     line
 }
 
-/// Column separators inside free text would shift the columns.
+/// Column separators and line breaks inside free text would shift the columns or start
+/// a new row, so `|` becomes `\|` and control characters become escapes like `\n`.
+/// Every free-text field written to the DSL (paths, ids, labels, signatures, summaries)
+/// goes through here.
 pub(crate) fn escape(text: &str) -> String {
-    text.replace('|', "\\|")
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '|' => out.push_str("\\|"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Edges between the given nodes as `(from alias, to alias, kind)`, sorted.
@@ -297,7 +312,7 @@ pub fn render_compact(
 
     let mut lines = vec![COMPACT_NODES_HEADER.to_owned()];
     for (path, rows) in files {
-        lines.push(path.to_owned());
+        lines.push(escape(path));
         lines.extend(rows);
     }
     if edge_count > 0 {
@@ -453,6 +468,44 @@ mod tests {
             "{compact}"
         );
         assert!(!compact.contains("contains"));
+    }
+
+    #[test]
+    fn escape_keeps_rows_on_one_line_and_columns_intact() {
+        assert_eq!(escape("plain text"), "plain text");
+        assert_eq!(escape("a|b"), "a\\|b");
+        assert_eq!(escape("a\nb\r\tc\u{1b}"), "a\\nb\\r\\tc\\u{1b}");
+    }
+
+    #[test]
+    fn awkward_paths_do_not_break_the_row_format() {
+        let g = crate::test_support::fixture_with_awkward_paths();
+        let nodes: Vec<NodeIndex> = g.nodes_by_id().collect();
+        let header = Header {
+            repo: "r",
+            total_nodes: nodes.len(),
+            budget: None,
+            truncated: 0,
+        };
+        let verbose = render(&g, &nodes, &header, &Summaries::default());
+        let row = verbose
+            .lines()
+            .find(|l| l.contains("|fn|") && l.contains("a\\|b.rs"))
+            .unwrap_or_else(|| panic!("{verbose}"));
+        assert!(row.contains("|a\\|b.rs:1-1|pub fn f()"), "{row}");
+        // Five columns: the escaped `|` in the path is not a separator.
+        assert_eq!(row.replace("\\|", "").matches('|').count(), 4, "{row}");
+        let newline_row = verbose
+            .lines()
+            .find(|l| l.contains("|fn|") && l.contains("c\\nd.rs"))
+            .unwrap_or_else(|| panic!("{verbose}"));
+        assert!(newline_row.contains("|c\\nd.rs:1-1|pub fn g()"), "{newline_row}");
+        assert!(!verbose.contains("\nd.rs"), "{verbose}");
+
+        let compact = render_compact(&g, &nodes, &header, &Summaries::default());
+        assert!(compact.contains("\na\\|b.rs\n"), "{compact}");
+        assert!(compact.contains("\nc\\nd.rs\n"), "{compact}");
+        assert!(!compact.contains("\nd.rs\n"), "{compact}");
     }
 
     #[test]
