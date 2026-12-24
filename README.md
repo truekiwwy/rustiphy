@@ -247,7 +247,7 @@ The MCP server exposes `get_architecture_map`, `search_symbols`, `get_context_sl
   file, then edges as `from>to` or `to<from`. Pass `verbose: true` to `get_context_slice`
   for one full row per symbol and edge, with communities.
 - A name shared by more than 5 symbols returns the list of ids to choose from.
-- Limits per call: `depth` 6, `limit` 100, `max_lines` 1000, `token_budget` 100 to 8000.
+- Limits per call: `depth` 6, `limit` 100, `max_lines` 1000, `token_budget` 100 to 8000, `symbols` 32, `max_communities` 100, `query` 500 bytes.
   Unknown parameters are refused.
 
 ### Languages
@@ -310,7 +310,7 @@ function = ['^job (?P<name>\w+)']  # trait, interface, type, const, macro
 struct = ['^shape (?P<name>\w+)']
 ```
 
-Patterns are linear time regular expressions (no lookaround) where `^` and `$` match at line ends, applied after comments are removed. An invalid pattern stops the build with the language and the rule at fault.
+Patterns are linear time regular expressions (no lookaround) where `^` and `$` match at line ends, applied after comments are removed. An invalid pattern stops the build with the language and the rule at fault. `rustiphy.toml` holds at most 256 KiB, 32 languages, 128 patterns in all and 64 entries in any other list of a language. Behind a symbolic link it is refused, and `tsconfig.json` and `jsconfig.json` are ignored.
 
 #### Limits
 
@@ -354,6 +354,7 @@ path = "../web"
 ```
 
 - `rustiphy mcp` started in the workspace folder, or in a repository that a workspace file in a parent folder lists, serves the whole workspace. Any other repository behaves as before.
+- A workspace file found this way may only list folders inside its own folder, because it can come with a cloned repository. For a layout with `../` paths, such as the one above, name it: `rustiphy mcp --workspace PATH`.
 - Ids: files are `repo:path`, symbols `repo:path::symbol`, routes `repo:path::GET /users/{id}`. A single repository keeps `path#symbol`.
 - Each repository keeps its own `.rustiphy/index.redb`. Facts and links live in `.rustiphy-workspace/links.redb` beside the workspace file. Consider adding `.rustiphy-workspace/` to `.gitignore`.
 
@@ -430,7 +431,7 @@ The server does not handle TLS: put a reverse proxy in front. See [docs/SERVER_D
 
 ```sh
 rustiphy build [PATH]            # create or refresh .rustiphy/index.redb (alias: index)
-rustiphy view [PATH]             # explore the force-directed graph in your browser (port 7842)
+rustiphy view [PATH]             # explore the graph in your browser (port 7842), at the printed address: it holds a token
 rustiphy query SYMBOL...         # compact subgraph around symbols, within a token budget
 rustiphy skeleton FILE           # file with function bodies stubbed out
 rustiphy bench [PATH]             # compare token cost with and without rustiphy

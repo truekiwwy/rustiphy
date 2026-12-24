@@ -42,7 +42,7 @@ Without options the server listens on `127.0.0.1:7850` and stores its data in `.
 
 - Keep the port on `127.0.0.1` (the compose default).
 - Set `public_url` to the `https` URL. Webhook and SSO callback URLs are built from it.
-- Set `trust_proxy = true` only behind a proxy that sets `X-Forwarded-For`. Its last entry is the client address; `CF-Connecting-IP` is read when that header is missing. Without `trust_proxy`, every client behind the proxy shares one address and its rate limits. With it and no proxy, anyone can forge the address.
+- Set `trust_proxy = true` only behind a proxy that sets `X-Forwarded-For`. Its last entry is the client address; `CF-Connecting-IP` is read when that header is missing. When `X-Forwarded-For` is there but its last entry is not an IP address, the address of the connection counts. Without `trust_proxy`, every client behind the proxy shares one address and its rate limits. With it and no proxy, anyone can forge the address.
 - Leave `secure_cookies = true`.
 
 nginx example (replace `api.rustiphy.xyz`, the address of the hosted service, by yours):
@@ -106,6 +106,7 @@ Members of an organization have a role: `readonly` sees its state, `developer` a
 - Expiry: optional, in days.
 - Rotate: replaces the key with one of the same rights and expiry. The old one stops at once.
 - Revoke: effective on the next request.
+- Admin keys: only an owner or the operator creates or rotates a key with the `admin` permission. A key is not tied to a member: removing or demoting someone does not revoke the keys they have seen, so revoke or rotate those. That includes admin keys an admin member created before this rule.
 
 Client setup with Claude Code:
 
@@ -207,7 +208,7 @@ org = "acme"
 role = "developer"
 ```
 
-Declare `{public_url}/auth/oidc/callback` at the provider. The flow is authorization code with PKCE. The provider must send an email address with `email_verified` set to true. Its domain selects the organization. A first sign-in creates the member with the given role and takes a seat; it fails when no seat is left.
+Declare `{public_url}/auth/oidc/callback` at the provider. The flow is authorization code with PKCE. The provider must send an email address with `email_verified` set to true. Its domain selects the organization. A first sign-in creates the member with the given role and takes a seat; it fails when no seat is left. A sign-in must come back within 10 minutes. One address holds at most 20 pending sign-ins; past that, or past 1000 in all, the oldest is dropped.
 
 Members can sign in only through SSO. Without SSO, give an administrator an `admin` API key.
 
