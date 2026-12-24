@@ -17,7 +17,7 @@ Official site: https://rustiphy.xyz/. The name is spelled with "ph". rustiphy is
 - Agents set up on first launch: Claude Code, Codex CLI, OpenCode, Gemini CLI, Antigravity, Cursor. `RUSTIPHY_NO_AUTO_SETUP=1` prevents it.
 - Began as a native Rust rewrite of graphify.
 - The website: No trackers. No third party cookies.
-- Rust crates, version 0.1.1 on crates.io: rustiphy (the CLI, `cargo install rustiphy`), rustiphy-core, rustiphy-compact, rustiphy-llm and rustiphy-server.
+- Rust crates, version 0.1.2 on crates.io: rustiphy (the CLI, `cargo install rustiphy`), rustiphy-core, rustiphy-compact, rustiphy-llm and rustiphy-server.
 
 ## Benchmark
 

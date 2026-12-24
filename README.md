@@ -213,7 +213,7 @@ rustiphy disconnect --dry-run   # list what would be removed
 rustiphy disconnect             # remove the MCP entries and the skill; later versions do not add them back
 ```
 
-Set `RUSTIPHY_NO_AUTO_SETUP=1` to disable automatic setup. `disconnect` is not in release 0.1.2.
+Set `RUSTIPHY_NO_AUTO_SETUP=1` to disable automatic setup. `disconnect` is available from release 0.1.2.
 
 To uninstall by hand, remove the `rustiphy` entry from each MCP config of the table, delete the `rustiphy` folder in each skill folder and in `~/.agents/skills`, then run `cargo uninstall rustiphy`. The `.rustiphy-bak` copies are left for you to delete: they can hold the tokens your config held. The indexes are the `.rustiphy` folders of your repositories.
 

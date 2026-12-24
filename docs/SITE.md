@@ -35,7 +35,7 @@ When a figure changes, change it everywhere: the bars and widths (`style.css`), 
 - `<head>` of `index.html`: title, description, canonical, Open Graph, X card and one JSON-LD block (`Organization`, `WebSite`, `SoftwareApplication`, `SoftwareSourceCode`, `FAQPage`). The JSON-LD repeats the visible page: when a price or an answer of the FAQ changes, change both, word for word. No rating and no review. `sameAs` ties the site to GitHub, crates.io and docs.rs: list only addresses that answer 200. Never set `rustify` as an `alternateName`.
 - `robots.txt` lets every crawler in, and names the AI ones. `sitemap.xml` lists both pages: update `lastmod` when their content changes.
 - `llms.txt` is the summary for AI engines. It must agree with the page and with `README.md`.
-- The last question of the FAQ and the note of `Local CLI` tell rustiphy from `rustify` and link its crates. Release 0.1.1 names the right repository and the site; 0.1.0 keeps the former name, `truekiwwy/rustify`, for good. What is left to do outside the site is in `docs/SEO_ACTION_PLAN.md`.
+- The last question of the FAQ and the note of `Local CLI` tell rustiphy from `rustify` and link its crates. Release 0.1.2 names the right repository and the site; 0.1.0 keeps the former name, `truekiwwy/rustify`, for good. What is left to do outside the site is in `docs/SEO_ACTION_PLAN.md`.
 - `site-docker/nginx.conf` sends `http` visitors to `https` with a 301, from the `CF-Visitor` header of Cloudflare.
 - `og-image.png` (1200 x 630) is for links to the site. `docs/assets/social-preview.png` (1280 x 640, the size GitHub asks for) is uploaded by hand in the settings of the repository.
 - `favicon.svg`, `apple-touch-icon.png` and the banners are vector copies of `logo_rustiphy.webp`: a 20 unit grid, an amber square from 6 to 14 and three branches 1.5 wide. On a light ground the branches are ink blue, because the ice blue of the logo is not readable there.
@@ -66,7 +66,7 @@ A new file in `site/` must also be added to `site-docker/Dockerfile` and `site-d
 
 `/stars.json` is the public answer of the GitHub API for the repository. Nginx asks for it at most once an hour, keeps the last good answer when GitHub fails, and sends nothing about the visitor. The browser only talks to `rustiphy.xyz`. When there is no answer, the footer shows no count. A host without this proxy, such as Cloudflare Pages, shows none either.
 
-Cloudflare keeps `style.css`, `motion.js` and the images for up to 4 hours. When one of them changes, also change its `?v=` value in `site/index.html` (the first 8 characters of its SHA-256; `og-image.png` appears twice), or visitors get the new page with the old files. Current values: `style.css?v=0767670b`, `motion.js?v=2be5e6b9`, `og-image.png?v=e561dcca`, `favicon.svg?v=d7529493` and `apple-touch-icon.png?v=2a0b5ea0`. `security.html` uses the same values for the style and the icons.
+Cloudflare keeps `style.css`, `motion.js` and the images for up to 4 hours. When one of them changes, also change its `?v=` value in `site/index.html` (the first 8 characters of its SHA-256; `og-image.png` appears twice), or visitors get the new page with the old files. Current values: `style.css?v=9b400ba0`, `motion.js?v=2be5e6b9`, `og-image.png?v=e561dcca`, `favicon.svg?v=d7529493` and `apple-touch-icon.png?v=2a0b5ea0`. `security.html` uses the same values for the style and the icons.
 
 ## Hosted pilot
 
