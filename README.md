@@ -105,7 +105,7 @@ From crates.io:
 cargo install rustiphy
 ```
 
-Use 0.1.1 or later. Release 0.1.0 is older: it reads Rust, Python, JavaScript and TypeScript only, and has no `serve`, `workspace` or `languages` command and no `get_symbol_source` tool.
+Use 0.1.2 or later. Release 0.1.0 is older: it reads Rust, Python, JavaScript and TypeScript only, and has no `serve`, `workspace` or `languages` command and no `get_symbol_source` tool.
 
 The binary goes to `~/.cargo/bin`.
 
@@ -213,7 +213,7 @@ rustiphy disconnect --dry-run   # list what would be removed
 rustiphy disconnect             # remove the MCP entries and the skill; later versions do not add them back
 ```
 
-Set `RUSTIPHY_NO_AUTO_SETUP=1` to disable automatic setup. `disconnect` is not in release 0.1.1.
+Set `RUSTIPHY_NO_AUTO_SETUP=1` to disable automatic setup. `disconnect` is not in release 0.1.2.
 
 To uninstall by hand, remove the `rustiphy` entry from each MCP config of the table, delete the `rustiphy` folder in each skill folder and in `~/.agents/skills`, then run `cargo uninstall rustiphy`. The `.rustiphy-bak` copies are left for you to delete: they can hold the tokens your config held. The indexes are the `.rustiphy` folders of your repositories.
 

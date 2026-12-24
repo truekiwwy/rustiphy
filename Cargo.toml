@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 homepage = "https://rustiphy.xyz/"
@@ -12,10 +12,10 @@ readme = "README.md"
 rust-version = "1.85"
 
 [workspace.dependencies]
-rustiphy-compact = { path = "crates/rustiphy-compact", version = "0.1.1", default-features = false }
-rustiphy-core = { path = "crates/rustiphy-core", version = "0.1.1", default-features = false }
-rustiphy-server = { path = "crates/rustiphy-server", version = "0.1.1", default-features = false }
-rustiphy-llm = { path = "crates/rustiphy-llm", version = "0.1.1", default-features = false }
+rustiphy-compact = { path = "crates/rustiphy-compact", version = "0.1.2", default-features = false }
+rustiphy-core = { path = "crates/rustiphy-core", version = "0.1.2", default-features = false }
+rustiphy-server = { path = "crates/rustiphy-server", version = "0.1.2", default-features = false }
+rustiphy-llm = { path = "crates/rustiphy-llm", version = "0.1.2", default-features = false }
 
 anyhow = "1.0.105"
 axum = { version = "0.8.8", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
