@@ -24,6 +24,9 @@ const MAX_COMMUNITY_MEMBERS: usize = 40;
 const MIN_COMMUNITY_MEMBERS: usize = 3;
 /// Results are written to the cache in batches of this size.
 const BATCH: usize = 32;
+/// Prompts are built and run this many at a time, so memory follows the chunk
+/// size rather than the repository size.
+const PROMPT_CHUNK: usize = 256;
 /// META key naming the model whose summaries `cached_summaries` returns.
 pub const MODEL_META_KEY: &str = "semantic_model";
 
@@ -73,33 +76,49 @@ pub async fn enrich(
     let keys: Vec<[u8; 32]> = nodes.keys().copied().collect();
     let cached = store.semantic_get(&keys)?;
     st.cached = cached.len();
+    let pending: Vec<([u8; 32], NodeIndex)> = nodes
+        .iter()
+        .filter(|(k, _)| !cached.contains_key(*k))
+        .map(|(k, ix)| (*k, *ix))
+        .collect();
     let mut sources: HashMap<String, Option<String>> = HashMap::new();
-    let mut jobs = Vec::new();
-    for (k, ix) in nodes.iter().filter(|(k, _)| !cached.contains_key(*k)) {
-        match node_prompt(&graph[*ix], root, &mut sources) {
-            Some(prompt) => jobs.push((*k, prompt)),
-            None => st.failed += 1,
+    for chunk in pending.chunks(PROMPT_CHUNK) {
+        let mut jobs = Vec::with_capacity(chunk.len());
+        for (k, ix) in chunk {
+            match node_prompt(&graph[*ix], root, &mut sources) {
+                Some(prompt) => jobs.push((*k, prompt)),
+                None => st.failed += 1,
+            }
         }
+        let (ok, failed) = run(&client, NODE_PROMPT, jobs, 48, store).await?;
+        st.summarized += ok;
+        st.failed += failed;
     }
-    let (ok, failed) = run(&client, NODE_PROMPT, jobs, 48, store).await?;
-    st.summarized = ok;
-    st.failed += failed;
 
     let labels = dsl::community_labels(g);
     let communities = community_keys(&model, g);
     let keys: Vec<[u8; 32]> = communities.values().map(|(k, _)| *k).collect();
     let cached = store.semantic_get(&keys)?;
     st.communities_cached = cached.len();
-    let jobs: Vec<([u8; 32], String)> = communities
+    let pending: Vec<u32> = communities
         .iter()
         .filter(|(_, (k, members))| {
             !cached.contains_key(k) && members.len() >= MIN_COMMUNITY_MEMBERS
         })
-        .map(|(c, (k, members))| (*k, community_prompt(g, labels.get(c), members)))
+        .map(|(c, _)| *c)
         .collect();
-    let (ok, failed) = run(&client, COMMUNITY_PROMPT, jobs, 16, store).await?;
-    st.communities_summarized = ok;
-    st.failed += failed;
+    for chunk in pending.chunks(PROMPT_CHUNK) {
+        let jobs: Vec<([u8; 32], String)> = chunk
+            .iter()
+            .map(|c| {
+                let (k, members) = &communities[c];
+                (*k, community_prompt(g, labels.get(c), members))
+            })
+            .collect();
+        let (ok, failed) = run(&client, COMMUNITY_PROMPT, jobs, 16, store).await?;
+        st.communities_summarized += ok;
+        st.failed += failed;
+    }
     Ok(st)
 }
 

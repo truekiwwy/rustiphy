@@ -88,7 +88,9 @@ struct Message {
 }
 
 impl LlmClient {
-    /// `Ok(None)` when no server answers `GET /models` within a second.
+    /// `Ok(None)` when nothing listens at the URL or `GET /models` times out within
+    /// a second. A server that answers with an error, such as a rejected API key,
+    /// is an `Err`, so the caller can report it instead of calling the server absent.
     pub async fn connect(cfg: &LlmConfig) -> Result<Option<Self>, LlmError> {
         let mut client = Self {
             http: reqwest::Client::builder().timeout(cfg.timeout).build()?,
@@ -97,8 +99,10 @@ impl LlmClient {
             model: String::new(),
             permits: Arc::new(Semaphore::new(cfg.concurrency.max(1))),
         };
-        let Ok(models) = client.models().await else {
-            return Ok(None);
+        let models = match client.models().await {
+            Ok(models) => models,
+            Err(LlmError::Http(e)) if e.is_connect() || e.is_timeout() => return Ok(None),
+            Err(e) => return Err(e),
         };
         client.model = match &cfg.model {
             Some(m) => m.clone(),
