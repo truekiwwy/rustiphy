@@ -1,6 +1,6 @@
 //! Per-file symbol and reference extraction over tree-sitter syntax trees.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -93,9 +93,11 @@ enum Item {
     },
     Call(Target),
     Imports(Imports),
+    /// Names a Rust parameter or `let` binds. `ty: None` means the type is not
+    /// known, which ends any earlier type of those names.
     Bind {
-        name: String,
-        ty: String,
+        names: Vec<String>,
+        ty: Option<String>,
     },
 }
 
@@ -207,6 +209,12 @@ pub(crate) fn extract_with(
     let mut cursor = tree.walk();
     let mut frames: Vec<Frame> = Vec::new();
     let mut values = Values::default();
+    // Bare-call refs with their scope and index in `facts.refs`, checked against
+    // the shadowing names once the walk is over.
+    let mut calls: Vec<(usize, usize)> = Vec::new();
+    // Names of untyped Rust `let`s, with their scope and frame depth: they lose
+    // their type when the `let` ends, after its initializer has been read.
+    let mut pending: Vec<(usize, usize, Vec<String>)> = Vec::new();
 
     loop {
         let n = cursor.node();
@@ -214,6 +222,7 @@ pub(crate) fn extract_with(
         let at = cursor.field_name();
         let mut inner = s;
         let mut descend = true;
+        let mut unbind: Vec<String> = Vec::new();
         let item = if n.is_named() {
             values.visit(lang, n, at, &frames, src, &scopes[s]);
             classify(lang, n, src, path, &scopes[s], &frames, aliases)
@@ -301,14 +310,18 @@ pub(crate) fn extract_with(
                 });
                 inner = scopes.len() - 1;
             }
-            Some(Item::Call(t)) => facts
-                .refs
-                .push(t.into_ref(RefSource::Local(scopes[s].node), EdgeKind::Calls)),
-            Some(Item::Bind { name, ty }) => {
+            Some(Item::Call(t)) => {
+                calls.push((s, facts.refs.len()));
+                facts.refs.push(t.into_ref(RefSource::Local(scopes[s].node), EdgeKind::Calls));
+            }
+            Some(Item::Bind { names, ty: Some(ty) }) => {
                 if scopes[s].local {
-                    scopes[s].types.insert(name, ty);
+                    for name in names {
+                        scopes[s].types.insert(name, ty.clone());
+                    }
                 }
             }
+            Some(Item::Bind { names, ty: None }) => unbind = names,
             Some(Item::Imports(found)) => {
                 let source = scopes[s].node;
                 // An `export` statement may wrap a definition.
@@ -327,14 +340,38 @@ pub(crate) fn extract_with(
                 node: n,
                 field: at,
             });
+            if !unbind.is_empty() {
+                pending.push((frames.len(), s, unbind));
+            }
             continue;
+        }
+        for name in &unbind {
+            scopes[s].types.remove(name);
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
+                // `f()` where `f` is a parameter or local calls that binding, not the import
+                // or definition of the same name.
+                let shadowed: HashSet<usize> = calls
+                    .iter()
+                    .filter(|&&(s, i)| {
+                        let r = &facts.refs[i];
+                        r.hint.is_none() && !r.member && values.shadowed(&scopes, s, &r.target)
+                    })
+                    .map(|&(_, i)| i)
+                    .collect();
                 let found = values.finish(&scopes);
                 facts.refs.extend(
                     found.map(|(s, kind, t)| t.into_ref(RefSource::Local(scopes[s].node), kind)),
                 );
+                if !shadowed.is_empty() {
+                    let mut index = 0_usize;
+                    facts.refs.retain(|_| {
+                        let keep = !shadowed.contains(&index);
+                        index += 1;
+                        keep
+                    });
+                }
                 bindings.apply(lang, &facts.nodes, &mut facts.refs);
                 // `f(user.name)` reads a property unless `user` is an import.
                 facts.refs.retain(|r| r.kind != EdgeKind::Uses || !r.member);
@@ -342,6 +379,14 @@ pub(crate) fn extract_with(
                 facts.exports.sort();
                 facts.exports.dedup();
                 return Some(facts);
+            }
+            // The `let`s whose frame ends here have read their initializers.
+            while pending.last().is_some_and(|p| p.0 == frames.len()) {
+                if let Some((_, scope, names)) = pending.pop() {
+                    for name in &names {
+                        scopes[scope].types.remove(name);
+                    }
+                }
             }
             frames.pop();
         }
@@ -559,23 +604,34 @@ fn rust(n: Ts, src: &str, scope: &Scope) -> Option<Item> {
                 ty
             };
             return Some(Item::Bind {
-                name: pattern_name(pattern, src)?,
-                ty,
+                names: vec![pattern_name(pattern, src)?],
+                ty: Some(ty),
             });
         }
         "let_declaration" => {
             let pattern = field(n, "pattern")?;
-            let name = pattern_name(pattern, src)?;
+            // Without a known type the `let` still rebinds its names, ending any earlier type.
             let ty = match field(n, "type") {
-                Some(t) => type_name(t, src)?,
-                None => constructor_type(field(n, "value")?, src, scope)?,
+                Some(t) => type_name(t, src),
+                None => field(n, "value").and_then(|v| constructor_type(v, src, scope)),
+            }
+            .and_then(|ty| {
+                if ty == "Self" {
+                    scope.owner.clone()
+                } else {
+                    Some(ty)
+                }
+            });
+            let (names, ty) = match pattern_name(pattern, src) {
+                Some(name) => (vec![name], ty),
+                // A destructuring `let` gives its names no type.
+                None => {
+                    let mut names = Vec::new();
+                    pattern_names(pattern, src, &mut names);
+                    (names, None)
+                }
             };
-            let ty = if ty == "Self" {
-                scope.owner.clone()?
-            } else {
-                ty
-            };
-            return Some(Item::Bind { name, ty });
+            return Some(Item::Bind { names, ty });
         }
         _ => return None,
     };
@@ -592,6 +648,16 @@ fn pattern_name(n: Ts, src: &str) -> Option<String> {
                 .find_map(|c| pattern_name(c, src))
         }
         _ => None,
+    }
+}
+
+/// Every name a destructuring Rust pattern binds, in order.
+fn pattern_names(n: Ts, src: &str, out: &mut Vec<String>) {
+    if n.kind() == "identifier" {
+        out.push(text(n, src).to_owned());
+    }
+    for c in named_children(n) {
+        pattern_names(c, src, out);
     }
 }
 
@@ -890,6 +956,57 @@ fn helper() -> Result<(), io::Error> { println!("hi"); Ok(()) }
                 ("Foo::req".into(), "y", Some("x")),
                 ("helper".into(), "println!", None),
                 ("helper".into(), "Ok", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_call_of_a_parameter_or_local_is_not_a_call_of_the_import() {
+        let import = "import { log } from './logger';\n";
+        let shadowed = run("a.js", &format!("{import}function run(log) {{ log('x'); }}"));
+        assert!(refs(&shadowed, EdgeKind::Calls).is_empty());
+        let local = run(
+            "a.js",
+            &format!("{import}function run() {{ const log = make(); log('x'); }}"),
+        );
+        assert_eq!(refs(&local, EdgeKind::Calls), [("run".into(), "make", None)]);
+        let rust = run(
+            "src/a.rs",
+            "use crate::logger::log;\nfn run(log: fn()) { log(); helper(); }",
+        );
+        assert_eq!(refs(&rust, EdgeKind::Calls), [("run".into(), "helper", None)]);
+    }
+
+    #[test]
+    fn let_without_known_type_ends_the_earlier_type() {
+        let f = run(
+            "src/a.rs",
+            "struct A;\nimpl A { fn pool(&self) -> A { A } fn go(&self) {} }\n\
+             fn f(a: A) { let a = a.pool(); a.go(); }\n\
+             fn g(a: A) { let (a, _) = (A, A); a.go(); }\n\
+             fn h(a: A) { let a = A::new(); a.go(); }",
+        );
+        let calls: Vec<(String, String, bool)> = f
+            .refs
+            .iter()
+            .filter(|r| r.kind == EdgeKind::Calls)
+            .map(|r| {
+                let from = match &r.source {
+                    RefSource::Local(i) => f.nodes[*i].qualified_name.clone(),
+                    RefSource::Named(n) => n.clone(),
+                };
+                (from, r.target.clone(), r.typed)
+            })
+            .collect();
+        // The initializer of a `let` still sees the type its name had before it.
+        assert_eq!(
+            calls,
+            [
+                ("f".into(), "pool".into(), true),
+                ("f".into(), "go".into(), false),
+                ("g".into(), "go".into(), false),
+                ("h".into(), "new".into(), false),
+                ("h".into(), "go".into(), true),
             ]
         );
     }

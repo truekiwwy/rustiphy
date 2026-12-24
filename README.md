@@ -314,7 +314,7 @@ Patterns are linear time regular expressions (no lookaround) where `^` and `$` m
 
 #### Limits
 
-- A call is linked only when the file proves its target. Calls on a receiver of unknown type, builtins and external packages produce no edge, so `find_callers` can miss callers outside Rust, Python, JavaScript and TypeScript. It is not a proof that code is unused. On an untyped receiver, or inside a macro such as `tokio::select!`, callers are missed in these languages too: check with `rg` before you delete or rename.
+- A call is linked only when the file proves its target. Calls on a receiver of unknown type link only to a unique match in a file the caller imports directly, never to a definition in the caller's own file; builtins and external packages produce no edge, so `find_callers` can miss callers outside Rust, Python, JavaScript and TypeScript. It is not a proof that code is unused. On an untyped receiver, or inside a macro such as `tokio::select!`, callers are missed in these languages too: check with `rg` before you delete or rename.
 - Text analysis links calls within one file only, and only when written `name(...)`: languages that call without parentheses (Haskell, OCaml, Clojure, PowerShell, Batch, Nix) get few or no call edges.
 - C and C++ prototypes are not indexed, and heavy macros can hide a definition. Kotlin types whose whole body sits on one line may be missed by the grammar.
 - C# properties and fields, CSS selectors and Terraform references are left out on purpose.

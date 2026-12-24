@@ -91,6 +91,19 @@ impl<'s> Values<'s> {
         }
     }
 
+    /// Whether a bare `name` used in scope `from` is a parameter or local of that
+    /// scope or of an enclosing one, so it does not name an import or a definition.
+    pub(crate) fn shadowed(&self, scopes: &[Scope], from: usize, name: &str) -> bool {
+        let mut at = Some(from);
+        while let Some(s) = at {
+            if self.bound.contains(&(s, name)) {
+                return true;
+            }
+            at = scopes[s].parent;
+        }
+        false
+    }
+
     /// References left once shadowed names are dropped, with the scope they start from.
     pub(crate) fn finish(
         self,

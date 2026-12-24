@@ -35,7 +35,8 @@ Errors: `thiserror` in libraries, `anyhow` in the CLI only.
   Ids do not contain line numbers, so they survive edits that only shift code.
 - Resolution: a trusted qualifier (a path like `a::b`, `self`/`this`, or a receiver named after
   a local or imported symbol) picks among candidates matching it, else no edge. An untyped
-  receiver (`user.save()`) resolves only in the current file or imported files. Bare names try
+  receiver (`user.save()`) resolves only in directly imported files, and only to a unique match;
+  the current file is not searched. Bare names try
   the current file, imported files, then a unique repo-wide free function. Ambiguity is no edge.
 - Module paths: in Python and JS/TS a relative import names exactly that file (index and
   `__init__` included), a bare or `@/` path matches any file whose path ends with it.

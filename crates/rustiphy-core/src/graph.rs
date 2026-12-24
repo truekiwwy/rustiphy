@@ -1436,8 +1436,10 @@ impl<'g> Resolver<'g, '_> {
     /// Resolution order: a trusted qualifier (path, `self`, inferred Rust type,
     /// or a known receiver) picks among hinted candidates; otherwise the
     /// caller's file, then imported files; repo-wide unique matches only where
-    /// `global` allows and never for untyped receivers. Ambiguity yields no edge,
-    /// and so does a std method name on an untyped Rust receiver.
+    /// `global` allows and never for untyped receivers. An untyped receiver of a
+    /// core language skips the caller's file: `d.get()` on a dict is not a method
+    /// defined beside it. Ambiguity yields no edge, and so does a std method name
+    /// on an untyped Rust receiver.
     fn resolve(
         &mut self,
         q: Query,
@@ -1475,14 +1477,20 @@ impl<'g> Resolver<'g, '_> {
                 && !(bare && n.kind == NodeKind::Method)
                 && g.lang_of(*i).shares_symbols_with(ctx.lang)
         };
-        let local: Vec<NodeIndex> = ctx
-            .local
-            .get(target)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(ok)
-            .collect();
+        // Untyped receivers of core languages are not matched against this file's own
+        // names (README, Limits); imported files still are.
+        let untyped = ctx.core && member && trusted.is_none();
+        let local: Vec<NodeIndex> = if untyped {
+            Vec::new()
+        } else {
+            ctx.local
+                .get(target)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(ok)
+                .collect()
+        };
         if let Some(h) = trusted {
             let hinted: Vec<NodeIndex> = self.hinted(target, h).into_iter().filter(ok).collect();
             return match hinted.as_slice() {
@@ -1724,6 +1732,21 @@ mod tests {
             (
                 "models.py",
                 "class OtherStruct:\n    def save(self):\n        pass\n",
+            ),
+        ]);
+        assert!(edges(&g, EdgeKind::Calls).is_empty());
+    }
+
+    #[test]
+    fn untyped_receiver_is_not_matched_to_its_own_file() {
+        let g = build(&[
+            (
+                "cache.py",
+                "class Cache:\n    def get(self, k):\n        pass\n\ndef f(d):\n    return d.get('x')\n",
+            ),
+            (
+                "store.js",
+                "class Store { save() {} }\nfunction run(s) { s.save(); }\n",
             ),
         ]);
         assert!(edges(&g, EdgeKind::Calls).is_empty());
@@ -2117,6 +2140,27 @@ mod tests {
                 pair("src/b.rs#constructed", "src/a.rs#Tensor::save"),
                 pair("src/b.rs#param", "src/a.rs#Tensor::save"),
             ]
+        );
+    }
+
+    #[test]
+    fn let_without_known_type_ends_the_receiver_type() {
+        let g = build(&[
+            (
+                "src/a.rs",
+                "pub struct Connection;\n\
+                 impl Connection { pub fn pool(&self) -> Pool { Pool } pub fn run(&self) {} }\n\
+                 pub struct Pool;\nimpl Pool { pub fn run(&self) {} }",
+            ),
+            (
+                "src/b.rs",
+                "use crate::a::Connection;\n\
+                 fn sync(conn: Connection) { let conn = conn.pool(); conn.run(); }",
+            ),
+        ]);
+        assert_eq!(
+            edges(&g, EdgeKind::Calls),
+            [pair("src/b.rs#sync", "src/a.rs#Connection::pool")]
         );
     }
 
