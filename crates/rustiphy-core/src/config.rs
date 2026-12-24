@@ -2,7 +2,6 @@
 //! recompiling, as line patterns and a block style.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -12,8 +11,18 @@ use crate::error::CoreError;
 use crate::heuristic::{Blocks, Rule, Rules, compile};
 use crate::lang::{Lang, name_matches};
 use crate::model::NodeKind;
+use crate::scan::read_config;
 
 pub const FILE_NAME: &str = "rustiphy.toml";
+
+// The file comes with the repository and its patterns run over every file of
+// their language: these bound what one can cost.
+const MAX_BYTES: u64 = 256 * 1024;
+const MAX_LANGUAGES: usize = 32;
+/// Definitions and imports of all languages; each compiles to 1 MiB at most.
+const MAX_PATTERNS: usize = 128;
+/// Entries of any other list of one language.
+const MAX_LIST: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,7 +99,7 @@ impl CustomLanguage {
 /// a config file.
 pub(crate) fn read(root: &Path) -> Result<Option<(Vec<CustomLanguage>, String)>, CoreError> {
     let path = root.join(FILE_NAME);
-    let text = match fs::read_to_string(&path) {
+    let text = match read_config(&path, MAX_BYTES) {
         Ok(text) => text,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(CoreError::Io { path, source }),
@@ -103,6 +112,16 @@ pub(crate) fn read(root: &Path) -> Result<Option<(Vec<CustomLanguage>, String)>,
 
 fn parse(text: &str) -> Result<Vec<CustomLanguage>, String> {
     let config: Config = toml_edit::de::from_str(text).map_err(|e| e.to_string())?;
+    let patterns: usize = config
+        .language
+        .iter()
+        .map(|d| d.definitions.values().map(Vec::len).sum::<usize>() + d.imports.len())
+        .sum();
+    if config.language.len() > MAX_LANGUAGES || patterns > MAX_PATTERNS {
+        return Err(format!(
+            "at most {MAX_LANGUAGES} languages and {MAX_PATTERNS} patterns in all"
+        ));
+    }
     let mut out: Vec<CustomLanguage> = Vec::new();
     for d in config.language {
         let id = d.id.clone();
@@ -126,6 +145,17 @@ fn build(d: Declared) -> Result<CustomLanguage, String> {
     }
     if d.extensions.is_empty() && d.filenames.is_empty() && d.shebangs.is_empty() {
         return Err("needs extensions, filenames or shebangs".to_owned());
+    }
+    let lists = [
+        d.extensions.len(),
+        d.filenames.len(),
+        d.shebangs.len(),
+        d.line_comments.len(),
+        d.block_comments.len(),
+        d.strings.len(),
+    ];
+    if lists.iter().any(|&n| n > MAX_LIST) {
+        return Err(format!("a list holds at most {MAX_LIST} entries"));
     }
     let delimiters = d.line_comments.iter().chain(&d.strings);
     let pairs = d.block_comments.iter().flat_map(|(a, b)| [a, b]);
@@ -228,6 +258,27 @@ mod tests {
         assert!(error("id = \"x\"\nextensions = [\"x\"]\nblocks = \"curly\"").contains("curly"));
         let twice = format!("[[language]]\n{base}[[language]]\n{base}");
         assert!(parse(&twice).unwrap_err().contains("twice"));
+    }
+
+    #[test]
+    fn a_hostile_file_is_bounded() {
+        let language = |n| {
+            format!("[[language]]\nid = \"l{n}\"\nextensions = [\"l{n}\"]\nblocks = \"line\"\n")
+        };
+        let many: String = (0..=MAX_LANGUAGES).map(language).collect();
+        assert!(parse(&many).unwrap_err().contains("languages"));
+        let imports = "'(?P<path>a)',".repeat(MAX_PATTERNS + 1);
+        let e = parse(&format!("{}imports = [{imports}]", language(0))).unwrap_err();
+        assert!(e.contains("patterns"), "{e}");
+        let strings = "'q',".repeat(MAX_LIST + 1);
+        let e = parse(&format!("{}strings = [{strings}]", language(0))).unwrap_err();
+        assert!(e.contains("entries"), "{e}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = "#".repeat(MAX_BYTES as usize + 1);
+        std::fs::write(dir.path().join(FILE_NAME), big).unwrap();
+        let e = read(dir.path()).unwrap_err().to_string();
+        assert!(e.contains("larger than"), "{e}");
     }
 
     #[test]

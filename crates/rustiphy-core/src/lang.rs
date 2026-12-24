@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -31,18 +31,31 @@ impl Lang {
     /// The language called `name`. Dynamic names live as long as the process:
     /// there is one per distinct extension or configured id.
     pub fn named(name: &str) -> Self {
-        static DYNAMIC: Mutex<Option<HashSet<&'static str>>> = Mutex::new(None);
-        if let Some(spec) = Self::builtin(name) {
-            return Self(spec.id);
+        if let Some(known) = Self::known(name) {
+            return known;
         }
-        let mut guard = DYNAMIC.lock().unwrap_or_else(|e| e.into_inner());
-        let names = guard.get_or_insert_default();
+        let mut names = Self::dynamic();
+        // Another thread may have added it since.
         if let Some(known) = names.get(name) {
             return Self(known);
         }
         let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
         names.insert(leaked);
         Self(leaked)
+    }
+
+    /// The language called `name`, if one already is: unlike [`Self::named`]
+    /// this keeps nothing, so it suits names a client sends.
+    fn known(name: &str) -> Option<Self> {
+        if let Some(spec) = Self::builtin(name) {
+            return Some(Self(spec.id));
+        }
+        Self::dynamic().get(name).map(|known| Self(known))
+    }
+
+    fn dynamic() -> MutexGuard<'static, HashSet<&'static str>> {
+        static DYNAMIC: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
+        DYNAMIC.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn builtin(name: &str) -> Option<&'static LanguageSpec> {
@@ -317,7 +330,7 @@ impl LanguageRegistry {
             .find(|c| c.claims(&file))
             .map(|c| c.lang)
             .or_else(|| by_name(&file))
-            .or_else(|| Some(Lang::named(id)))
+            .or_else(|| Lang::known(id))
     }
 
     /// Every known language, custom ones first.
@@ -649,6 +662,15 @@ mod tests {
         for rel in ["a.go", "a.zorg", "bin/tool", "build/a.py", "vendor/a.rs"] {
             assert!(r.is_candidate(rel), "{rel}");
         }
+    }
+
+    #[test]
+    fn a_name_a_client_makes_up_is_not_kept() {
+        let r = LanguageRegistry::builtin();
+        assert_eq!(r.lookup("made-up-by-a-client"), None);
+        assert_eq!(Lang::known("made-up-by-a-client"), None);
+        let seen = Lang::named("seen-in-a-repository");
+        assert_eq!(r.lookup("Seen-In-A-Repository"), Some(seen));
     }
 
     #[test]

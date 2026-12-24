@@ -1,12 +1,13 @@
 //! TypeScript/JavaScript path aliases from `tsconfig.json` or `jsconfig.json`.
 
-use std::fs;
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::imports::strip_index;
+use crate::scan::read_config;
 
+const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const JS_EXTENSIONS: &[&str] = &[".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"];
 
 /// `compilerOptions.paths` and `baseUrl` of the repository root config.
@@ -19,7 +20,7 @@ pub(crate) struct JsAliases {
 impl JsAliases {
     pub(crate) fn load(root: &Path) -> Self {
         for name in ["tsconfig.json", "jsconfig.json"] {
-            let Ok(text) = fs::read_to_string(root.join(name)) else {
+            let Ok(text) = read_config(&root.join(name), MAX_BYTES) else {
                 continue;
             };
             if let Some(aliases) = Self::parse(&text, "") {
@@ -64,7 +65,7 @@ impl JsAliases {
             .iter()
             .filter_map(|(pattern, targets)| {
                 let captured = match_pattern(pattern, spec)?;
-                let score = pattern.find('*').map_or(usize::MAX, |i| i);
+                let score = pattern.find('*').unwrap_or(usize::MAX);
                 Some((score, captured, targets))
             })
             .max_by_key(|(score, _, _)| *score);

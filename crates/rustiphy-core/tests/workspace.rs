@@ -644,3 +644,21 @@ fn a_restricted_graph_holds_nothing_of_the_other_repositories() {
     let every: BTreeSet<String> = ws.repos.iter().map(|r| r.id.clone()).collect();
     assert_eq!(dump(&restrict(&full, &every)), dump(&full));
 }
+
+#[test]
+fn a_workspace_file_found_on_the_way_stays_in_its_folder() {
+    let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let away = outside.path().display();
+    let config = format!("[workspace]\nname = \"t\"\n[[repo]]\nid = \"home\"\npath = '{away}'\n");
+    write(dir.path(), FILE_NAME, &config);
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let err = WorkspaceConfig::find(dir.path()).unwrap_err().to_string();
+    assert!(err.contains("--workspace"), "{err}");
+    assert!(
+        WorkspaceConfig::find(&dir.path().join("sub"))
+            .unwrap()
+            .is_none()
+    );
+    // Naming it is trusting it.
+    assert!(WorkspaceConfig::load(dir.path()).is_ok());
+}

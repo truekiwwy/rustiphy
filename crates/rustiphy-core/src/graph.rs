@@ -8,7 +8,6 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, Metadata};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
@@ -26,6 +25,10 @@ use crate::model::{EdgeKind, Node, NodeKind};
 use crate::outline::{FILE, PACKAGE, SAME_DIR, join_path};
 use crate::scan::{Scan, Skipped, Stamp};
 use crate::{community, scan};
+
+/// Re-export hops followed: the walk recurses, and input must not decide how
+/// deep. Real chains are a handful long.
+const MAX_REEXPORT_HOPS: usize = 64;
 
 /// Edge identity inside one in-memory graph.
 pub type EdgeKey = (NodeIndex, NodeIndex, EdgeKind);
@@ -381,7 +384,7 @@ impl CodeGraph {
             name_index: &mut HashMap::new(),
         };
         let (mut seen, mut hits) = (HashSet::new(), BTreeSet::new());
-        resolver.exposed_by(file, target, EdgeKind::Imports, &mut seen, &mut hits);
+        resolver.exposed_by(file, target, EdgeKind::Imports, 0, &mut seen, &mut hits);
         unique(hits.into_iter())
     }
 
@@ -469,7 +472,7 @@ impl CodeGraph {
         }
         let indexed = self.files.contains_key(rel);
         let known = indexed || self.skipped.contains_key(rel);
-        let meta = fs::metadata(&abs).ok().filter(Metadata::is_file);
+        let meta = scan::plain_file(root, rel);
         let Some(meta) =
             meta.filter(|_| !scan::is_excluded(rel) && (known || scan::is_indexable(root, rel)))
         else {
@@ -1141,7 +1144,7 @@ impl<'g> Resolver<'g, '_> {
             if !files.is_empty() || module.starts_with('/') {
                 let (mut seen, mut hits) = (HashSet::new(), BTreeSet::new());
                 for &file in &files {
-                    self.exposed_by(file, &r.target, r.kind, &mut seen, &mut hits);
+                    self.exposed_by(file, &r.target, r.kind, 0, &mut seen, &mut hits);
                 }
                 // A symbol the graph does not hold still ties the two files together.
                 if hits.is_empty() && r.kind == EdgeKind::Imports {
@@ -1289,6 +1292,7 @@ impl<'g> Resolver<'g, '_> {
             (&r.target, r.hint.as_deref()),
             r.kind,
             import,
+            0,
             &mut HashSet::new(),
             &mut hits,
         );
@@ -1318,10 +1322,11 @@ impl<'g> Resolver<'g, '_> {
         file: NodeIndex,
         target: &'g str,
         kind: EdgeKind,
+        hops: usize,
         seen: &mut HashSet<(NodeIndex, &'g str)>,
         hits: &mut BTreeSet<NodeIndex>,
     ) {
-        if !seen.insert((file, target)) {
+        if hops > MAX_REEXPORT_HOPS || !seen.insert((file, target)) {
             return;
         }
         let g = self.g;
@@ -1355,11 +1360,11 @@ impl<'g> Resolver<'g, '_> {
             match &e.module {
                 Some(module) => {
                     for from in self.module_files(module, state.lang) {
-                        self.exposed_by(from, wanted, kind, seen, hits);
+                        self.exposed_by(from, wanted, kind, hops + 1, seen, hits);
                     }
                 }
                 None if wanted != target => {
-                    self.exposed_by(file, wanted, kind, seen, hits);
+                    self.exposed_by(file, wanted, kind, hops + 1, seen, hits);
                 }
                 None => {}
             }
@@ -1387,10 +1392,11 @@ impl<'g> Resolver<'g, '_> {
         (target, hint): (&'g str, Option<&'g str>),
         kind: EdgeKind,
         stars: bool,
+        hops: usize,
         seen: &mut HashSet<(&'g str, Option<&'g str>)>,
         hits: &mut BTreeSet<NodeIndex>,
     ) {
-        if !seen.insert((target, hint)) {
+        if hops > MAX_REEXPORT_HOPS || !seen.insert((target, hint)) {
             return;
         }
         let g = self.g;
@@ -1425,7 +1431,7 @@ impl<'g> Resolver<'g, '_> {
                         .collect();
                     // Without a hint every wildcard is already visited here.
                     if found.is_empty() && (name != STAR || hint.is_some()) {
-                        self.rust_exports((wanted, from), kind, stars, seen, hits);
+                        self.rust_exports((wanted, from), kind, stars, hops + 1, seen, hits);
                     }
                     hits.extend(found);
                 }

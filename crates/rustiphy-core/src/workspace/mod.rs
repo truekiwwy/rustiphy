@@ -30,6 +30,7 @@ use link::Linked;
 
 /// Declares a workspace; its folder is what relative repository paths start from.
 pub const FILE_NAME: &str = "rustiphy-workspace.toml";
+const MAX_FILE_BYTES: u64 = 256 * 1024;
 
 /// `repo NUL path` -> cached facts of one file.
 const FACTS: TableDefinition<&str, &[u8]> = TableDefinition::new("workspace_facts");
@@ -81,7 +82,7 @@ impl WorkspaceConfig {
         } else {
             path.to_path_buf()
         };
-        let text = fs::read_to_string(&file).map_err(|source| CoreError::Io {
+        let text = scan::read_config(&file, MAX_FILE_BYTES).map_err(|source| CoreError::Io {
             path: file.clone(),
             source,
         })?;
@@ -148,7 +149,9 @@ impl WorkspaceConfig {
     /// lists it as a repository.
     pub fn find(dir: &Path) -> Result<Option<Self>, CoreError> {
         if dir.join(FILE_NAME).is_file() {
-            return Self::load(dir).map(Some);
+            let config = Self::load(dir)?;
+            config.check_contained()?;
+            return Ok(Some(config));
         }
         let Some(file) = dir
             .ancestors()
@@ -160,12 +163,36 @@ impl WorkspaceConfig {
         };
         // A parent's mistake must not stop a repository that can work alone.
         let config = Self::load(&file)
+            .and_then(|c| c.check_contained().map(|()| c))
             .inspect_err(|e| eprintln!("[workspace] ignored: {e}"))
             .ok();
         let real = dir.canonicalize().ok();
         Ok(config.filter(|c| {
             real.is_some() && c.repo.iter().any(|r| r.path.canonicalize().ok() == real)
         }))
+    }
+
+    /// A workspace file the user did not name may come with a cloned
+    /// repository: it must not have folders outside its own read and written.
+    fn check_contained(&self) -> Result<(), CoreError> {
+        let root = self.root.canonicalize().ok();
+        let inside = |path: &Path| {
+            let real = path.canonicalize().ok();
+            root.as_ref()
+                .zip(real)
+                .is_some_and(|(root, real)| real.starts_with(root))
+        };
+        let Some(repo) = self.repo.iter().find(|r| !inside(&r.path)) else {
+            return Ok(());
+        };
+        Err(CoreError::Config {
+            path: self.root.join(FILE_NAME),
+            reason: format!(
+                "repo {} is outside this folder: if you trust this file, pass --workspace {}",
+                repo.id,
+                self.root.display()
+            ),
+        })
     }
 
     pub fn name(&self) -> &str {

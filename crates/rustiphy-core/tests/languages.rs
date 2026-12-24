@@ -649,3 +649,22 @@ fn skipped_files_do_not_defeat_the_up_to_date_check() {
     reconcile(&mut g, Some(&store), root).unwrap();
     assert_same(&g, &cold(root), "once the file holds code");
 }
+
+/// A definition that never ends stops at the next one, instead of scanning and
+/// holding the rest of the file.
+#[test]
+fn unterminated_definitions_stay_local() {
+    let registry = LanguageRegistry::builtin();
+    for (name, line) in [
+        ("a.sql", "CREATE TABLE tN (\n"),
+        ("a.sol", "function fN() public\n"),
+    ] {
+        let src: String = (0..20_000)
+            .map(|i| line.replace('N', &i.to_string()))
+            .collect();
+        let lang = registry.detect(name, &src).unwrap();
+        let facts = rustiphy_core::extract(name, lang, &src).unwrap();
+        assert_eq!(facts.nodes.len(), 20_001, "{name}");
+        assert_eq!(facts.nodes[1].end_line, 1, "{name}");
+    }
+}

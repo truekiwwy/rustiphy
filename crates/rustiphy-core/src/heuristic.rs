@@ -18,6 +18,10 @@ use crate::outline::{Parsed, RawDef, RefAt, file_import};
 
 /// Compiled size allowed for one pattern: far above any real one.
 const PATTERN_SIZE_LIMIT: usize = 1 << 20;
+/// How far past the next definition the end of one is looked for: a match
+/// inside its own head can pass for the next one, an unterminated definition
+/// must not scan the rest of the file.
+const HEAD_OVERRUN: usize = 4096;
 
 /// How a definition ends.
 #[derive(Debug)]
@@ -353,10 +357,11 @@ impl Rules {
         // `head` may already hold the opening brace, or the line break after the name.
         let first_line = line_end(src, head.end.max(head.start + 1) - 1);
         let one_line = (first_line, None);
+        let limit = next.saturating_add(HEAD_OVERRUN).min(src.len());
         if src[head.start..].starts_with('#') {
             // A preprocessor directive runs over lines continued by a backslash.
             let mut end = first_line;
-            while src[..end].ends_with('\\') && end < src.len() {
+            while src[..end].ends_with('\\') && end < limit {
                 end = line_end(src, next_line(src, end));
             }
             return (end, None);
@@ -365,14 +370,14 @@ impl Rules {
             && !src[head.start..first_line].contains(['{', '(', '[']);
         match &self.blocks {
             Blocks::Braces | Blocks::Guess | Blocks::End(_) if value => one_line,
-            Blocks::Braces => braces(src, ends, head.start).unwrap_or(one_line),
+            Blocks::Braces => braces(src, ends, head.start, limit).unwrap_or(one_line),
             Blocks::Guess => {
-                braces(src, ends, head.start).unwrap_or_else(|| indented(src, head.start))
+                braces(src, ends, head.start, limit).unwrap_or_else(|| indented(src, head.start))
             }
             Blocks::Indent => indented(src, head.start),
             Blocks::End(_) => {
                 if matches!(kind, NodeKind::Const | NodeKind::Type) {
-                    return braces(src, ends, head.start).unwrap_or(one_line);
+                    return braces(src, ends, head.start, limit).unwrap_or(one_line);
                 }
                 let Some(&(start, end)) = ends.closed.get(&head.start) else {
                     return one_line;
@@ -389,8 +394,15 @@ impl Rules {
                 .map_or(one_line, |&end| (end, None)),
             Blocks::Until(c) => {
                 let mut end = line_end(src, head.start);
-                while end < src.len() && !src[..end].trim_end().ends_with(*c) {
+                // Last character written so far, blank lines aside.
+                let mut last = src[head.start..end].trim_end().chars().next_back();
+                while end < limit && last != Some(*c) {
+                    let from = end;
                     end = line_end(src, end + 1);
+                    last = src[from..end].trim_end().chars().next_back().or(last);
+                }
+                if last != Some(*c) {
+                    end = src[..next].trim_end().len().max(first_line);
                 }
                 (end, body_after(src, head.end, end))
             }
@@ -532,11 +544,16 @@ impl Ends {
 }
 
 /// The `{ }` block of the statement starting at `at`, unless a `;` or a blank
-/// line comes first.
-fn braces(src: &str, ends: &Ends, at: usize) -> Option<(usize, Option<Range<usize>>)> {
+/// line comes first. Only opens before `limit`.
+fn braces(
+    src: &str,
+    ends: &Ends,
+    at: usize,
+    limit: usize,
+) -> Option<(usize, Option<Range<usize>>)> {
     let mut parens = 0i32;
     let mut blank = false;
-    for (i, &b) in src.as_bytes().iter().enumerate().skip(at) {
+    for (i, &b) in src.as_bytes()[..limit].iter().enumerate().skip(at) {
         match b {
             b'(' | b'[' => parens += 1,
             b')' | b']' => parens -= 1,

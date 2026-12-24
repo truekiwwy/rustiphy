@@ -1097,6 +1097,10 @@ struct Parent<'r> {
 }
 
 /// Where the routers of one repository are mounted.
+/// Routers visited to place one route. Each level mounted twice doubles the
+/// paths, and the walk recurses, both at the will of the indexed code.
+const MAX_MOUNT_STEPS: usize = 256;
+
 struct Mounts<'r> {
     routers: HashMap<At<'r>, &'r Router>,
     parents: HashMap<At<'r>, Vec<Parent<'r>>>,
@@ -1166,20 +1170,24 @@ impl<'r> Mounts<'r> {
 
     /// Full prefixes a router answers under; empty when none is proven.
     fn prefixes(&self, rel: &'r str, key: &'r str) -> BTreeSet<String> {
-        self.resolve((rel, key), &mut Vec::new())
+        let mut steps = MAX_MOUNT_STEPS;
+        let found = self.resolve((rel, key), &mut Vec::new(), &mut steps);
+        // A walk cut short proves nothing: some answers would be missing.
+        if steps == 0 { BTreeSet::new() } else { found }
     }
 
-    fn resolve(&self, at: At<'r>, seen: &mut Vec<At<'r>>) -> BTreeSet<String> {
-        if self.tainted.contains(&at) || seen.contains(&at) {
+    fn resolve(&self, at: At<'r>, seen: &mut Vec<At<'r>>, steps: &mut usize) -> BTreeSet<String> {
+        if *steps == 0 || self.tainted.contains(&at) || seen.contains(&at) {
             return BTreeSet::new();
         }
+        *steps -= 1;
         let router = self.routers.get(&at);
         let own = router.map_or(Some(""), |r| r.prefix.as_deref());
         let Some(parents) = self.parents.get(&at) else {
             let root = router.map_or(at.0.ends_with(".rs"), |r| r.root);
             return match at.1.split_once("::") {
                 // A local router ends up in what its function returns or serves.
-                Some((function, _)) if root => self.resolve((at.0, function), seen),
+                Some((function, _)) if root => self.resolve((at.0, function), seen, steps),
                 _ if root => own.map(str::to_owned).into_iter().collect(),
                 _ => BTreeSet::new(),
             };
@@ -1187,13 +1195,16 @@ impl<'r> Mounts<'r> {
         seen.push(at);
         let mut out = BTreeSet::new();
         for p in parents {
+            if *steps == 0 {
+                break;
+            }
             let own = if p.replaces { Some("") } else { own };
             let (Some(prefix), Some(own)) = (p.prefix, own) else {
                 continue;
             };
             let below = join(prefix, own);
             out.extend(
-                self.resolve(p.router, seen)
+                self.resolve(p.router, seen, steps)
                     .iter()
                     .map(|above| join(above, &below)),
             );
@@ -1242,6 +1253,27 @@ mod tests {
         ] {
             assert_eq!(url(unknown), None, "{unknown}");
         }
+    }
+
+    #[test]
+    fn mounts_that_multiply_are_given_up() {
+        const LAYERS: usize = 40;
+        let names: Vec<String> = (0..=LAYERS).map(|i| format!("r{i}")).collect();
+        let mut parents: HashMap<At, Vec<Parent>> = HashMap::new();
+        for pair in names.windows(2) {
+            let child = parents.entry(("app.js", &pair[0])).or_default();
+            child.extend(["/a", "/b"].map(|prefix| Parent {
+                router: ("app.js", &pair[1]),
+                prefix: Some(prefix),
+                replaces: true,
+            }));
+        }
+        let mounts = Mounts {
+            routers: HashMap::new(),
+            parents,
+            tainted: HashSet::new(),
+        };
+        assert!(mounts.prefixes("app.js", "r0").is_empty());
     }
 
     #[test]

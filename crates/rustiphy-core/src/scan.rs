@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -351,6 +352,40 @@ pub(crate) fn facts_of(
         return Err(CoreError::Unrecognized { path: path() });
     }
     Ok(facts)
+}
+
+/// Metadata of `rel` under `root` when it is a regular file reached without
+/// any link: the walk follows none, so nothing else may either.
+pub(crate) fn plain_file(root: &Path, rel: &str) -> Option<Metadata> {
+    let mut path = root.to_path_buf();
+    let mut meta = None;
+    for part in rel.split('/') {
+        path.push(part);
+        meta = Some(
+            fs::symlink_metadata(&path)
+                .ok()
+                .filter(|m| !m.is_symlink())?,
+        );
+    }
+    meta.filter(Metadata::is_file)
+}
+
+/// Reads a file through which a repository configures its analysis: never
+/// through a link, which could name any file, nor beyond `limit` bytes.
+pub(crate) fn read_config(path: &Path, limit: u64) -> io::Result<String> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other(
+            "not a regular file, links are not followed",
+        ));
+    }
+    let mut text = String::new();
+    File::open(path)?
+        .take(limit + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(io::Error::other(format!("larger than {limit} bytes")));
+    }
+    Ok(text)
 }
 
 /// Root-relative path with `/` separators on every platform.

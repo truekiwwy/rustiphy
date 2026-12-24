@@ -87,6 +87,7 @@ impl GraphStore {
 
     /// Opens the index for writing, or read-only when another process writes to it.
     pub fn open_or_create(db_path: &Path) -> Result<Self, CoreError> {
+        refuse_links(db_path)?;
         let deadline = Instant::now() + OPEN_TIMEOUT;
         loop {
             match Self::open_writer(db_path) {
@@ -477,6 +478,23 @@ fn builder() -> Builder {
 }
 
 /// Moves an unusable index to `index.redb.old` and starts a new one.
+/// A clone may bring the folder of an index as a link: opening it would then
+/// write wherever the link points.
+fn refuse_links(db_path: &Path) -> Result<(), CoreError> {
+    let link = [db_path.parent(), Some(db_path)]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_symlink());
+    match link {
+        None => Ok(()),
+        Some(path) => Err(CoreError::Config {
+            path: path.to_path_buf(),
+            reason: "is a symbolic link, which rustiphy does not write through: remove it"
+                .to_owned(),
+        }),
+    }
+}
+
 fn recreate(db_path: &Path) -> Result<Database, CoreError> {
     let stale = db_path.with_extension("redb.old");
     fs::rename(db_path, &stale).map_err(|source| CoreError::Io {

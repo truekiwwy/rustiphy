@@ -123,7 +123,9 @@ pub fn sync_paths<'a>(
             break;
         }
         let prefix = format!("{rel}/");
-        if abs.is_dir() {
+        // A link is not followed: what was indexed under its name goes.
+        let link = abs.is_symlink();
+        if abs.is_dir() && !link {
             // A directory created or moved in brings files that get no event of their own.
             let files = match &mut listed {
                 Some(files) => files,
@@ -138,7 +140,7 @@ pub fn sync_paths<'a>(
                     .filter(|r| r.starts_with(&prefix))
                     .map(|r| (r.clone(), true)),
             );
-        } else if !abs.exists() {
+        } else if link || !abs.exists() {
             targets.extend(
                 graph
                     .tracked()

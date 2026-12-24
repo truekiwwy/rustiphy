@@ -585,3 +585,99 @@ fn second_handle_reads_and_follows_the_writer() {
     let next = GraphStore::open_or_create(&GraphStore::default_path(root)).unwrap();
     assert!(next.is_writable());
 }
+
+/// A link to a directory: a junction on Windows, which needs no privilege.
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn a_sync_never_reads_through_a_link() {
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "a.rs", "pub fn outside_secret() {}\n");
+    // The watcher may name the file behind the link, or the link itself; a
+    // reconcile names neither.
+    for named in [Some("src/a.rs"), Some("src"), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "src/a.rs", "pub fn inside() {}\n");
+        let mut graph = cold(root);
+        fs::remove_dir_all(root.join("src")).unwrap();
+        link_dir(outside.path(), &root.join("src"));
+        match named {
+            Some(rel) => sync_paths(&mut graph, None, root, [root.join(rel).as_path()]),
+            None => reconcile(&mut graph, None, root),
+        }
+        .unwrap();
+        assert!(!graph.has_file("src/a.rs"), "{named:?}");
+        assert!(graph.index_of("src/a.rs#outside_secret").is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_turned_into_a_link_leaves_the_graph() {
+    let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = dir.path();
+    write(outside.path(), "a.rs", "pub fn outside_secret() {}\n");
+    write(root, "b.rs", "pub fn inside() {}\n");
+    let mut graph = cold(root);
+    fs::remove_file(root.join("b.rs")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("a.rs"), root.join("b.rs")).unwrap();
+    sync_paths(&mut graph, None, root, [root.join("b.rs").as_path()]).unwrap();
+    assert!(!graph.has_file("b.rs"));
+}
+
+#[test]
+fn re_export_chains_are_followed_only_so_far() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for i in 0..100 {
+        write(
+            root,
+            &format!("m{i}.py"),
+            &format!("from m{} import X\n", i + 1),
+        );
+    }
+    write(root, "m100.py", "def X():\n    pass\n");
+    let caller = "from m{} import X\n\ndef use():\n    X()\n";
+    write(root, "near.py", &caller.replace("{}", "90"));
+    write(root, "far.py", &caller.replace("{}", "0"));
+    let graph = cold(root);
+    assert!(has_edge(&graph, "near.py#use", "m100.py#X"));
+    assert!(!has_edge(&graph, "far.py#use", "m100.py#X"));
+}
+
+#[test]
+fn an_index_folder_that_is_a_link_is_refused() {
+    let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    link_dir(outside.path(), &dir.path().join(".rustiphy"));
+    let db = GraphStore::default_path(dir.path());
+    let err = GraphStore::open_or_create(&db).err().unwrap().to_string();
+    assert!(err.contains("symbolic link"), "{err}");
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_index_file_that_is_a_link_is_refused() {
+    let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let db = GraphStore::default_path(dir.path());
+    fs::create_dir(dir.path().join(".rustiphy")).unwrap();
+    let target = outside.path().join("elsewhere");
+    fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink(&target, &db).unwrap();
+    assert!(GraphStore::open_or_create(&db).is_err());
+    assert_eq!(fs::metadata(&target).unwrap().len(), 0);
+}
