@@ -1,6 +1,6 @@
 //! Per-file symbol and reference extraction over tree-sitter syntax trees.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -187,6 +187,8 @@ pub(crate) fn extract_with(
     };
     let mut bindings = Bindings::default();
     let mut seen: HashMap<String, u32> = HashMap::new();
+    // Qualified path of each type-scope node, first definition wins.
+    let mut type_nodes: HashMap<String, usize> = HashMap::new();
     let fields = Rc::new(if lang == Lang::RUST {
         rust_fields(&tree, src)
     } else {
@@ -252,6 +254,9 @@ pub(crate) fn extract_with(
                     signature: signature(&src[n.start_byte()..body_start.unwrap_or(n.end_byte())]),
                     hash: hash(&src[n.byte_range()]),
                 });
+                if kind.is_type_scope() {
+                    type_nodes.entry(qualified.clone()).or_insert(idx);
+                }
                 facts.contains.push((parent.node, idx));
                 facts.refs.extend(
                     heritage
@@ -279,10 +284,10 @@ pub(crate) fn extract_with(
             }
             Some(Item::Impl { ty, tr }) => {
                 let parent = &scopes[s];
-                let local = facts
-                    .nodes
-                    .iter()
-                    .position(|x| x.name == ty && x.kind.is_type_scope());
+                // The impl's type is the one at the same qualified path. A
+                // same-named type in another module is a different type.
+                let qualified = join(&parent.prefix, sep, &ty);
+                let local = type_nodes.get(&qualified).copied();
                 if let Some(t) = tr {
                     let source =
                         local.map_or_else(|| RefSource::Named(ty.clone()), RefSource::Local);
@@ -291,7 +296,7 @@ pub(crate) fn extract_with(
                 let fields = Rc::clone(&parent.fields);
                 scopes.push(Scope {
                     node: local.unwrap_or(parent.node),
-                    prefix: join(&parent.prefix, sep, &ty),
+                    prefix: qualified,
                     owner: Some(ty),
                     in_type: true,
                     local: parent.local,
@@ -468,6 +473,29 @@ pub(crate) fn target_of(f: Ts, src: &str, scope: &Scope) -> Option<Target> {
     })
 }
 
+/// Name of the type a Rust `impl` block is for. `&T` and `&mut T` are looked
+/// through and `dyn Trait` is named by its trait. Other shapes (slices,
+/// tuples, arrays, fn pointers) have no name, so their normalized source text
+/// stands in as the owner. Their methods then stay methods and do not become
+/// free functions.
+fn impl_target(mut t: Ts, src: &str, scope: &Scope) -> String {
+    while t.kind() == "reference_type" {
+        match field(t, "type") {
+            Some(inner) => t = inner,
+            None => break,
+        }
+    }
+    if t.kind() == "dynamic_type" {
+        if let Some(tr) = field(t, "trait") {
+            t = tr;
+        }
+    }
+    match target_of(t, src, scope) {
+        Some(target) => target.name,
+        None => text(t, src).split_whitespace().collect::<Vec<_>>().join(" "),
+    }
+}
+
 /// Base types are named through modules (`mixins.M`, `ns.Base`), never through locals.
 fn heritage_of(f: Ts, src: &str, scope: &Scope) -> Option<Target> {
     target_of(f, src, scope).map(|t| Target {
@@ -523,7 +551,7 @@ fn rust(n: Ts, src: &str, scope: &Scope) -> Option<Item> {
         "type_item" => NodeKind::Type,
         "mod_item" if field(n, "body").is_some() => NodeKind::Module,
         "impl_item" => {
-            let ty = target_of(field(n, "type")?, src, scope)?.name;
+            let ty = impl_target(field(n, "type")?, src, scope);
             let tr = field(n, "trait").and_then(|t| heritage_of(t, src, scope));
             return Some(Item::Impl { ty, tr });
         }
@@ -621,14 +649,22 @@ fn constructor_type(expr: Ts, src: &str, scope: &Scope) -> Option<String> {
     }
 }
 
-/// Field types of every struct and union in a Rust file.
+/// Field types of every struct and union in a Rust file, keyed by short name.
+/// A name declared more than once is left out: the fields are keyed without
+/// modules, so they could come from the wrong struct.
 fn rust_fields(tree: &tree_sitter::Tree, src: &str) -> HashMap<String, HashMap<String, String>> {
     let mut out = HashMap::new();
+    let mut declared = HashSet::new();
+    let mut repeated = HashSet::new();
     let mut cursor = tree.walk();
     loop {
         let n = cursor.node();
         if matches!(n.kind(), "struct_item" | "union_item") {
             if let (Some(name), Some(body)) = (field(n, "name"), field(n, "body")) {
+                let key = text(name, src).to_owned();
+                if !declared.insert(key.clone()) {
+                    repeated.insert(key.clone());
+                }
                 let mut fields = HashMap::new();
                 for c in named_children(body) {
                     if c.kind() != "field_declaration" {
@@ -641,7 +677,7 @@ fn rust_fields(tree: &tree_sitter::Tree, src: &str) -> HashMap<String, HashMap<S
                     }
                 }
                 if !fields.is_empty() {
-                    out.insert(text(name, src).to_owned(), fields);
+                    out.insert(key, fields);
                 }
             }
         }
@@ -653,6 +689,7 @@ fn rust_fields(tree: &tree_sitter::Tree, src: &str) -> HashMap<String, HashMap<S
                 break;
             }
             if !cursor.goto_parent() {
+                out.retain(|key, _| !repeated.contains(key));
                 return out;
             }
         }
@@ -902,6 +939,73 @@ fn helper() -> Result<(), io::Error> { println!("hi"); Ok(()) }
             [("?Other".into(), "Display", None)]
         );
         assert_eq!(defs(&f), [(NodeKind::Method, "Other::fmt")]);
+    }
+
+    #[test]
+    fn rust_impl_of_reference_type_is_for_the_referent() {
+        let f = run(
+            "b.rs",
+            "impl<'a> IntoIterator for &'a Graph { fn into_iter(self) {} }",
+        );
+        assert_eq!(
+            refs(&f, EdgeKind::Implements),
+            [("?Graph".into(), "IntoIterator", None)]
+        );
+        assert_eq!(defs(&f), [(NodeKind::Method, "Graph::into_iter")]);
+    }
+
+    #[test]
+    fn rust_impl_of_unnamed_type_keeps_methods_as_methods() {
+        let f = run("b.rs", "impl Tr for [u8] { fn f(&self) {} }");
+        assert_eq!(refs(&f, EdgeKind::Implements), [("?[u8]".into(), "Tr", None)]);
+        assert_eq!(defs(&f), [(NodeKind::Method, "[u8]::f")]);
+    }
+
+    #[test]
+    fn rust_impl_binds_to_type_in_its_own_module() {
+        let f = run(
+            "m.rs",
+            "mod a { pub struct Config; impl Config { fn x() {} } }\n\
+             mod b { pub struct Config; impl Display for Config { fn fmt(&self) {} } }",
+        );
+        assert_eq!(
+            defs(&f),
+            [
+                (NodeKind::Module, "a"),
+                (NodeKind::Struct, "a::Config"),
+                (NodeKind::Method, "a::Config::x"),
+                (NodeKind::Module, "b"),
+                (NodeKind::Struct, "b::Config"),
+                (NodeKind::Method, "b::Config::fmt"),
+            ]
+        );
+        assert!(f.contains.contains(&(2, 3)));
+        assert!(f.contains.contains(&(5, 6)));
+        assert_eq!(
+            refs(&f, EdgeKind::Implements),
+            [("b::Config".into(), "Display", None)]
+        );
+    }
+
+    #[test]
+    fn rust_impl_does_not_bind_to_same_named_type_elsewhere() {
+        let f = run(
+            "m.rs",
+            "mod a { pub struct Config; } mod b { impl Display for Config { fn fmt(&self) {} } }",
+        );
+        assert_eq!(
+            refs(&f, EdgeKind::Implements),
+            [("?Config".into(), "Display", None)]
+        );
+        assert_eq!(
+            defs(&f),
+            [
+                (NodeKind::Module, "a"),
+                (NodeKind::Struct, "a::Config"),
+                (NodeKind::Module, "b"),
+                (NodeKind::Method, "b::Config::fmt"),
+            ]
+        );
     }
 
     #[test]
