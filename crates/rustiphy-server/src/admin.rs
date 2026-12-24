@@ -27,6 +27,9 @@ const SSO_STATE: &str = "rustiphy_sso";
 const CHECKOUT: &str = "/api/billing/checkout";
 const SESSION_LIFE: Duration = Duration::from_secs(12 * 3600);
 const MAX_SESSIONS: usize = 10_000;
+/// Sessions one identity may hold at once. Its own oldest make way for a new
+/// one, so signing in often cannot push out anyone else's session.
+const MAX_SESSIONS_PER_WHO: usize = 100;
 /// How long a new secret waits for the page that shows it.
 const FLASH_LIFE: Duration = Duration::from_secs(60);
 const AUDIT_SHOWN: usize = 50;
@@ -42,6 +45,20 @@ enum Who {
     Operator,
     Key(String),
     Member { org: String, email: String },
+}
+
+impl Who {
+    /// Whether both name the same identity, for counting its sessions.
+    fn same_as(&self, other: &Who) -> bool {
+        match (self, other) {
+            (Who::Operator, Who::Operator) => true,
+            (Who::Key(a), Who::Key(b)) => a == b,
+            (Who::Member { org: a, email: x }, Who::Member { org: b, email: y }) => {
+                a == b && x == y
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -67,8 +84,26 @@ impl Sessions {
         let token = random_hex::<32>();
         let mut all = self.open.lock().unwrap_or_else(|e| e.into_inner());
         all.retain(|_, s| s.since.elapsed() < SESSION_LIFE);
-        if all.len() >= MAX_SESSIONS {
-            all.clear();
+        let mut mine: Vec<(Instant, [u8; 32])> = all
+            .iter()
+            .filter(|(_, s)| s.who.same_as(&who))
+            .map(|(digest, s)| (s.since, *digest))
+            .collect();
+        mine.sort_unstable();
+        let excess = (mine.len() + 1).saturating_sub(MAX_SESSIONS_PER_WHO);
+        for (_, digest) in mine.iter().take(excess) {
+            all.remove(digest);
+        }
+        // Only when the table is full, across all identities, does the oldest go.
+        while all.len() >= MAX_SESSIONS {
+            let Some(oldest) = all
+                .iter()
+                .min_by_key(|(_, s)| s.since)
+                .map(|(digest, _)| *digest)
+            else {
+                break;
+            };
+            all.remove(&oldest);
         }
         let session = Session {
             who,
@@ -1043,6 +1078,41 @@ fn webhooks(body: &mut String, forms: &Forms<'_>, app: &App, org: &Org) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_identity_signing_in_often_does_not_sign_out_the_operator() {
+        let sessions = Sessions::default();
+        let operator = sessions.open(Who::Operator);
+        let attacker = || Who::Key("key-a".to_owned());
+        for _ in 0..MAX_SESSIONS + 1 {
+            sessions.open(attacker());
+        }
+        assert!(sessions.get(&operator).is_some());
+        let all = sessions.open.lock().unwrap();
+        assert!(all.len() <= MAX_SESSIONS);
+        let held = all.values().filter(|s| s.who.same_as(&attacker())).count();
+        assert_eq!(held, MAX_SESSIONS_PER_WHO);
+    }
+
+    #[test]
+    fn a_full_table_drops_only_its_oldest_session() {
+        let sessions = Sessions::default();
+        let first = sessions.open(Who::Key("key-0".to_owned()));
+        for i in 1..MAX_SESSIONS {
+            sessions.open(Who::Key(format!("key-{i}")));
+        }
+        assert_eq!(sessions.open.lock().unwrap().len(), MAX_SESSIONS);
+
+        // Sessions opened within one clock tick share an instant, so make the
+        // first one clearly the oldest. A fresh machine may have no such instant.
+        if let Some(old) = Instant::now().checked_sub(Duration::from_secs(60)) {
+            let digest = sha256(first.as_bytes());
+            sessions.open.lock().unwrap().get_mut(&digest).unwrap().since = old;
+            sessions.open(Who::Key("key-new".to_owned()));
+            assert!(sessions.get(&first).is_none());
+            assert_eq!(sessions.open.lock().unwrap().len(), MAX_SESSIONS);
+        }
+    }
 
     #[test]
     fn a_flash_is_shown_once_soon_and_to_its_session_and_organization() {

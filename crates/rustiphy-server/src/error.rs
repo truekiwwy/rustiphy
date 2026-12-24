@@ -4,7 +4,7 @@ use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rustiphy_core::CoreError;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::plan::QuotaError;
 
@@ -110,10 +110,45 @@ impl From<CoreError> for AppError {
             return Self::internal(e);
         }
         // Quoting the file would show it to keys that do not see its repository.
-        crate::log("error", json!({ "cause": e.to_string() }));
+        log_config(&e);
         Self::Conflict(
             "a repository of this workspace has an invalid rustiphy.toml: fix it, push, and sync again",
         )
+    }
+}
+
+/// Logs a `rustiphy.toml` error by its file and first line only.
+pub(crate) fn log_config(e: &CoreError) {
+    if let Some(fields) = config_log(e) {
+        crate::log("error", fields);
+    }
+}
+
+/// What the log keeps of a `rustiphy.toml` error. The rest of the reason
+/// quotes the file, which may hold a credential, so it is left out.
+fn config_log(e: &CoreError) -> Option<Value> {
+    let CoreError::Config { path, reason } = e else {
+        return None;
+    };
+    let first = reason.lines().next().unwrap_or_default();
+    Some(json!({ "config": path.display().to_string(), "cause": first }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_config_error_is_logged_by_its_first_line_only() {
+        let e = CoreError::Config {
+            path: "/srv/data/rustiphy.toml".into(),
+            reason: "TOML parse error at line 1, column 12\n  |\n1 | api_token = \"ghp_secret\n"
+                .to_owned(),
+        };
+        let fields = config_log(&e).unwrap();
+        assert_eq!(fields["cause"], "TOML parse error at line 1, column 12");
+        assert_eq!(fields["config"], "/srv/data/rustiphy.toml");
+        assert!(!fields.to_string().contains("ghp_secret"));
     }
 }
 

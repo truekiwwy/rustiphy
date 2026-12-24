@@ -19,10 +19,10 @@ use rustiphy_compact::{
 };
 use rustiphy_core::scan::read_source;
 use rustiphy_core::workspace::{global_id, restrict};
-use rustiphy_core::{CodeGraph, LanguageRegistry, Node, Workspace};
+use rustiphy_core::{CodeGraph, CoreError, LanguageRegistry, Node, Workspace};
 use rustiphy_llm::cached_summaries;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Upper bounds on what one call may ask for, so no answer floods an agent's context.
 const MAX_DEPTH: usize = 6;
@@ -373,11 +373,11 @@ impl RustiphyMcp {
         };
         let registry = match LanguageRegistry::load(&root) {
             Ok(r) => r,
-            Err(e) => return fail(e.to_string()),
+            Err(e) => return fail(settings_unreadable(&e)),
         };
         let src = match read_source(&abs) {
             Ok(src) => src,
-            Err(e) => return fail(e.to_string()),
+            Err(e) => return fail(unreadable(&p.file, &e)),
         };
         let lang = registry.detect(&file.replace('\\', "/"), &src);
         let Some(lang) = lang.filter(|_| registry.is_candidate(&file)) else {
@@ -424,7 +424,7 @@ impl RustiphyMcp {
         };
         let src = match read_source(&abs) {
             Ok(src) => src,
-            Err(e) => return fail(e.to_string()),
+            Err(e) => return fail(unreadable(&node.path, &e)),
         };
         let lines: Vec<&str> = src.lines().collect();
         let start = node.start_line.max(1) as usize - 1;
@@ -583,6 +583,29 @@ fn resolve_symbol(g: &CodeGraph, symbol: &str) -> Result<Node, String> {
             Err(msg)
         }
     }
+}
+
+/// What a tenant reads when a file cannot be read. Server paths stay out of
+/// it: the error itself goes to the log.
+fn unreadable(file: &str, e: &CoreError) -> String {
+    match e {
+        CoreError::TooLarge { limit, .. } => format!("{file} skipped: larger than {limit} bytes"),
+        CoreError::Binary { .. } => format!("{file} skipped: binary or not UTF-8"),
+        CoreError::Minified { .. } => format!("{file} skipped: minified bundle"),
+        _ => {
+            crate::log("error", json!({ "cause": e.to_string() }));
+            format!("cannot read {file}")
+        }
+    }
+}
+
+/// What a tenant reads when the repository's `rustiphy.toml` cannot be loaded.
+fn settings_unreadable(e: &CoreError) -> String {
+    match e {
+        CoreError::Config { .. } => crate::error::log_config(e),
+        _ => crate::log("error", json!({ "cause": e.to_string() })),
+    }
+    "this repository's rustiphy.toml cannot be loaded".to_owned()
 }
 
 /// `file` resolved under `root`, refusing anything that escapes it.

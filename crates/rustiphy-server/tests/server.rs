@@ -748,6 +748,32 @@ async fn a_hostile_repository_reads_nothing_outside_itself() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_oversized_file_is_reported_without_server_paths() {
+    let t = Test::start(|_| {}).await;
+    let big = Origin::new(t.dir.path(), "big", &[("src/lib.rs", "pub fn small() {}\n")]);
+    // Over the indexing limit: not indexed, but a tool still tries to read it.
+    std::fs::write(big.0.join("data.json"), vec![b'1'; 3 << 20]).unwrap();
+    big.push(&[]);
+    let op = t.sign_in(OPERATOR).await;
+    t.org(&op, "acme", "pro", &[("big", &big)]).await;
+    let owner = t.key(&op, "acme", &[("read", "on")]).await;
+    t.synced(&owner, 1).await;
+    let r = t
+        .rpc(
+            &owner,
+            "/mcp",
+            "tools/call",
+            json!({"name": "get_file_skeleton", "arguments": {"file": "big:data.json"}}),
+        )
+        .await;
+    let text = r.text().await.unwrap();
+    assert!(text.contains("big:data.json skipped: larger than"), "{text}");
+    let data = t.dir.path().join("data").display().to_string();
+    assert!(!text.contains(&data), "{text}");
+    t.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn quotas_and_plans_answer_with_clear_errors() {
     let mut t = Test::start(|_| {}).await;
     let op = t.sign_in(OPERATOR).await;
