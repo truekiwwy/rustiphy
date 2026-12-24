@@ -50,13 +50,11 @@ fn test_viewer_http_endpoints() {
         .read_line(&mut first)
         .unwrap();
     let _viewer = Viewer(child);
-    let port: u16 = first
-        .trim()
-        .rsplit(':')
-        .next()
-        .and_then(|p| p.split_whitespace().next())
-        .and_then(|p| p.parse().ok())
-        .unwrap_or_else(|| panic!("no port in {first:?}"));
+    let (port, token) = first
+        .split_once("http://127.0.0.1:")
+        .and_then(|(_, rest)| rest.split_whitespace().next()?.split_once("/?token="))
+        .unwrap_or_else(|| panic!("no address in {first:?}"));
+    let port: u16 = port.parse().unwrap();
     let host = format!("127.0.0.1:{port}");
 
     let (status, page) = get(port, "/", &host);
@@ -64,7 +62,16 @@ fn test_viewer_http_endpoints() {
     assert!(page.to_lowercase().starts_with("<!doctype html>"));
     assert!(page.contains("/api/graph"), "the page loads the graph API");
 
-    let (status, body) = get(port, "/api/graph", &host);
+    for path in [
+        "/api/graph",
+        "/api/graph?token=guess",
+        "/api/slice?seed=check",
+    ] {
+        assert_eq!(get(port, path, &host).0, 403, "{path}");
+    }
+
+    let graph_path = format!("/api/graph?token={token}");
+    let (status, body) = get(port, &graph_path, &host);
     assert_eq!(status, 200);
     let graph: Value = serde_json::from_str(&body).unwrap();
     let nodes = graph["nodes"].as_array().unwrap();
@@ -84,17 +91,17 @@ fn test_viewer_http_endpoints() {
             .any(|e| e[2] == "calls")
     );
 
-    let (status, body) = get(
-        port,
-        "/api/slice?seed=src%2Flib.rs%23check&budget=300",
-        &host,
-    );
+    let slice_path = format!("/api/slice?token={token}&seed=src%2Flib.rs%23check&budget=300");
+    let (status, body) = get(port, &slice_path, &host);
     assert_eq!(status, 200);
     let slice: Value = serde_json::from_str(&body).unwrap();
     assert!(slice["tokens"].as_u64().unwrap() <= 300);
     assert!(slice["dsl"].as_str().unwrap().starts_with("# META:"));
 
-    assert_eq!(get(port, "/api/slice", &host).0, 400);
+    assert_eq!(
+        get(port, &format!("/api/slice?token={token}"), &host).0,
+        400
+    );
     assert_eq!(get(port, "/nope", &host).0, 404);
-    assert_eq!(get(port, "/api/graph", "evil.example:80").0, 403);
+    assert_eq!(get(port, &graph_path, "evil.example:80").0, 403);
 }

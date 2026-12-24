@@ -301,6 +301,16 @@ fn test_mcp_tools_end_to_end() {
     for (tool, arguments, reason) in [
         ("search_symbols", json!({"query": "  "}), "query is empty"),
         (
+            "search_symbols",
+            json!({"query": "a ".repeat(300)}),
+            "longer than",
+        ),
+        (
+            "get_context_slice",
+            json!({"symbols": vec!["parse"; 33]}),
+            "at most 32",
+        ),
+        (
             "get_context_slice",
             json!({"symbols": []}),
             "at least one symbol",
@@ -616,4 +626,21 @@ fn a_workspace_is_served_as_one_graph() {
     );
     let (_, found) = c.call("search_symbols", json!({"query": "alone"}));
     assert!(found[0].contains("\na.py#alone|fn|"), "{found:?}");
+}
+
+#[test]
+fn the_map_lists_at_most_a_hundred_communities() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file holding a function nothing calls is a community of its own.
+    for i in 0..120 {
+        let src = format!("pub fn f{i}() {{}}\n");
+        fs::write(dir.path().join(format!("m{i}.rs")), src).unwrap();
+    }
+    let mut c = Client::start(dir.path());
+    c.initialize();
+    let (err, map) = c.call(
+        "get_architecture_map",
+        json!({"max_communities": 1_000_000, "token_budget": 8000}),
+    );
+    assert!(!err && map[0].contains("communities=100/120"), "{map:?}");
 }

@@ -3,7 +3,7 @@
 //! `<file>.rustiphy-bak` before their first change. `rustiphy disconnect` undoes it.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -496,6 +496,18 @@ fn backup(path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(kept))
 }
 
+/// A new file only its owner can read, whatever the umask: it receives configs
+/// that may hold tokens.
+fn create_private(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // A copy left by an interrupted run keeps the mode it was made with.
+    let _ = fs::remove_file(path);
+    options.open(path)
+}
+
 /// Write then rename, so an agent never reads a half-written config.
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
     // Follow a symlinked config (dotfiles) instead of replacing the link with a file.
@@ -506,10 +518,15 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
     let mut tmp = path.clone().into_os_string();
     tmp.push(".rustiphy-tmp");
     let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, text).context("cannot write")?;
-    // Keep restrictive permissions on configs that may hold tokens.
-    if let Ok(meta) = fs::metadata(&path) {
-        let _ = fs::set_permissions(&tmp, meta.permissions());
+    // Keep restrictive permissions on configs that may hold tokens, from the
+    // first byte: the copy is never open to more accounts than the original.
+    let keep = fs::metadata(&path).ok().map(|m| m.permissions());
+    create_private(&tmp)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .context("cannot write")?;
+    // A replaced config gets its permissions back; a new one stays private.
+    if let Some(keep) = keep {
+        let _ = fs::set_permissions(&tmp, keep);
     }
     fs::rename(&tmp, &path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
@@ -529,6 +546,29 @@ mod tests {
 
     fn json_at(path: &Path) -> Value {
         serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_copy_of_a_config_is_closed_to_other_accounts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let open_to = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        // Left wide open by an interrupted run.
+        let tmp = dir.path().join("config.toml.rustiphy-tmp");
+        fs::write(&tmp, "old").unwrap();
+        open_to(&tmp, 0o644);
+        create_private(&tmp).unwrap();
+        assert_eq!(mode(&tmp) & 0o077, 0);
+
+        let config = dir.path().join("config.toml");
+        fs::write(&config, "a").unwrap();
+        for kept in [0o600, 0o644] {
+            open_to(&config, kept);
+            write_atomic(&config, "b").unwrap();
+            assert_eq!(mode(&config), kept);
+        }
     }
 
     #[test]

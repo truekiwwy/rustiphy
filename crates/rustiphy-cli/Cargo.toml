@@ -30,6 +30,7 @@ lang-all = ["rustiphy-core/lang-all"]
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+getrandom.workspace = true
 petgraph.workspace = true
 notify-debouncer-mini.workspace = true
 rayon.workspace = true

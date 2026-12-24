@@ -356,7 +356,7 @@ async function load() {
   readColors();
   let data;
   try {
-    const r = await fetch("/api/graph");
+    const r = await fetch("/api/graph" + location.search);
     if (!r.ok) throw new Error("HTTP " + r.status);
     data = await r.json();
   } catch (e) {
@@ -712,7 +712,7 @@ function select(i, keepHash, fromCanvas) {
   state.lastSlice = null;
   redraw();
   if (i < 0) {
-    if (!keepHash) history.replaceState(null, "", location.pathname);
+    if (!keepHash) history.replaceState(null, "", location.pathname + location.search);
     $("inspector").replaceChildren(...emptyInspector());
     return;
   }
@@ -870,7 +870,7 @@ async function fetchSlice() {
   if (state.selected < 0) return;
   const seq = ++state.sliceSeq;
   const node = state.nodes[state.selected];
-  const url = `/api/slice?seed=${encodeURIComponent(node.id)}&depth=${state.depth}&budget=${state.budget}`;
+  const url = `/api/slice?seed=${encodeURIComponent(node.id)}&depth=${state.depth}&budget=${state.budget}&token=${new URLSearchParams(location.search).get("token")}`;
   let slice;
   try {
     const r = await fetch(url);

@@ -24,6 +24,8 @@ struct View {
     repo: String,
     graph_json: String,
     port: u16,
+    /// Asked by the API: every account of the machine reaches loopback.
+    token: String,
 }
 
 pub async fn run(path: &Path, port: u16, open: bool) -> Result<()> {
@@ -41,14 +43,18 @@ pub async fn run(path: &Path, port: u16, open: bool) -> Result<()> {
         .to_ip()
         .map(|a| a.port())
         .ok_or_else(|| anyhow!("viewer is not listening on TCP"))?;
+    let mut secret = [0u8; 16];
+    getrandom::fill(&mut secret).map_err(|e| anyhow!("no randomness from the system: {e}"))?;
+    let token = format!("{:032x}", u128::from_ne_bytes(secret));
+    let url = format!("http://127.0.0.1:{port}/?token={token}");
     let view = Arc::new(View {
         graph_json: graph_json(&graph, &summaries, &repo),
         graph,
         summaries,
         repo,
         port,
+        token,
     });
-    let url = format!("http://127.0.0.1:{port}");
     println!("[view] serving {url} (Ctrl+C to stop)");
     if open {
         open_browser(&url);
@@ -63,7 +69,8 @@ pub async fn run(path: &Path, port: u16, open: bool) -> Result<()> {
     Ok(())
 }
 
-/// Loopback only: the page exposes the repository's code structure.
+/// Loopback only, and the API asks for the token of the run: the page exposes
+/// the repository's code structure.
 fn bind(port: u16) -> Result<Server> {
     let candidates = (0..PORT_ATTEMPTS)
         .filter_map(|i| port.checked_add(i))
@@ -111,10 +118,15 @@ fn handle(view: &View, request: Request) {
     } else if request.method() != &tiny_http::Method::Get {
         text(405, "GET only")
     } else {
+        let params = params(&query);
+        let allowed = params.get("token") == Some(&view.token);
         match path.as_str() {
             "/" | "/index.html" => body(200, "text/html; charset=utf-8", PAGE.to_owned()),
+            "/api/graph" | "/api/slice" if !allowed => {
+                text(403, "open the address printed by rustiphy view")
+            }
             "/api/graph" => body(200, "application/json", view.graph_json.clone()),
-            "/api/slice" => slice(view, &params(&query)),
+            "/api/slice" => slice(view, &params),
             _ => text(404, "not found"),
         }
     };
