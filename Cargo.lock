@@ -1689,7 +1689,7 @@ dependencies = [
 
 [[package]]
 name = "rustiphy"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "rustiphy-compact"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "petgraph",
  "rustiphy-core",
@@ -1724,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "rustiphy-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bincode",
  "blake3",
@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "rustiphy-llm"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "petgraph",
@@ -1788,7 +1788,7 @@ dependencies = [
 
 [[package]]
 name = "rustiphy-server"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "axum",
