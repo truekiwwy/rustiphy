@@ -388,6 +388,25 @@ impl CodeGraph {
         unique(hits.into_iter())
     }
 
+    /// What the class or interface `ty` itself declares as `name`, not what it inherits.
+    pub(crate) fn member(&self, ty: NodeIndex, name: &str, kind: EdgeKind) -> Option<NodeIndex> {
+        let owner = &self.graph[ty];
+        let node = |i: NodeIndex| &self.graph[i];
+        // Overloads are one symbol: the first id stands for it.
+        self.by_name(name)
+            .iter()
+            .copied()
+            .filter(|_| owner.kind.is_type_scope())
+            .filter(|&i| {
+                let n = node(i);
+                let prefix = n.qualified_name.strip_suffix(name);
+                n.path == owner.path
+                    && kind.accepts(n.kind)
+                    && prefix.and_then(|p| p.strip_suffix('.')) == Some(&owner.qualified_name)
+            })
+            .min_by(|&a, &b| node(a).id.cmp(&node(b).id))
+    }
+
     /// Smallest symbol of `rel` around a line, or its file node.
     pub(crate) fn enclosing(&self, rel: &str, line: u32) -> Option<NodeIndex> {
         let nodes = &self.files.get(rel)?.nodes;
@@ -1004,6 +1023,8 @@ struct FileCtx<'g> {
     /// these are types or modules, not untyped locals.
     known: HashSet<&'g str>,
     imported: BTreeSet<&'g str>,
+    /// JavaScript: `(name, module)` of an import to what it resolves to.
+    types: HashMap<(&'g str, &'g str), NodeIndex>,
 }
 
 /// Name to resolve, with its receiver information.
@@ -1040,6 +1061,7 @@ impl<'g> Resolver<'g, '_> {
             local: HashMap::new(),
             known: HashSet::new(),
             imported: BTreeSet::new(),
+            types: HashMap::new(),
         };
         let parents: HashSet<usize> = state.contains.iter().map(|&(p, _)| p).collect();
         for (i, &ix) in state.nodes.iter().enumerate() {
@@ -1089,8 +1111,11 @@ impl<'g> Resolver<'g, '_> {
             .collect();
         // Only direct imports open their file to guesses on untyped receivers: with
         // re-exports, `tensor.dtype()` would match any type of the crate behind them.
-        for to in direct.iter().filter_map(|&(_, to)| to) {
+        for (r, to) in direct.iter().filter_map(|&(r, to)| Some((r, to?))) {
             ctx.imported.insert(g.graph[to].path.as_str());
+            if let Some(module) = &r.module {
+                ctx.types.insert((&r.target, module), to);
+            }
         }
         let resolved: Vec<(&RawRef, NodeIndex)> = direct
             .into_iter()
@@ -1135,7 +1160,21 @@ impl<'g> Resolver<'g, '_> {
         if let Some(module) = r.module.as_deref().filter(|_| !ctx.core) {
             return self.placed(r, module, ctx);
         }
-        if let Some(module) = &r.module {
+        let js_typed = r.typed && ctx.lang != Lang::RUST;
+        if js_typed {
+            let name = r.hint.as_deref()?;
+            let ty = match &r.module {
+                Some(module) => ctx.types.get(&(name, module.as_str())).copied(),
+                None => {
+                    let named = ctx.local.get(name).into_iter().flatten().copied();
+                    unique(named.filter(|&i| g.graph[i].kind.is_type_scope()))
+                }
+            };
+            // A type from outside the repository: its methods are not here either.
+            if let Some(own) = g.member(ty?, &r.target, r.kind) {
+                return Some(own);
+            }
+        } else if let Some(module) = &r.module {
             let mut files = self.module_files(module, ctx.lang);
             if files.is_empty() && ctx.lang == Lang::PYTHON && r.kind == EdgeKind::Imports {
                 // A package without `__init__.py`: only its submodules can be imported.
@@ -1166,7 +1205,8 @@ impl<'g> Resolver<'g, '_> {
             },
             _ => false,
         };
-        let hint = r.hint.as_deref();
+        // The type is known but not where it gets this method from: as good as untyped.
+        let hint = r.hint.as_deref().filter(|_| !js_typed);
         // A bare name used as a value is never a method.
         let bare_value = r.kind == EdgeKind::Uses && hint.is_none();
         let accept = |k| r.kind.accepts(k) && !(bare_value && k == NodeKind::Method);
@@ -1175,7 +1215,7 @@ impl<'g> Resolver<'g, '_> {
                 target: &r.target,
                 hint,
                 member: r.member,
-                typed: r.typed,
+                typed: r.typed && !js_typed,
             },
             ctx,
             &accept,
@@ -2122,6 +2162,41 @@ mod tests {
                 pair("src/b.rs#constructed", "src/a.rs#Tensor::new"),
                 pair("src/b.rs#constructed", "src/a.rs#Tensor::save"),
                 pair("src/b.rs#param", "src/a.rs#Tensor::save"),
+            ]
+        );
+    }
+
+    #[test]
+    fn typed_javascript_fields_resolve_to_their_class() {
+        let g = build(&[
+            (
+                "src/db.ts",
+                "export class Base { close() {} }\n\
+                 export class Db extends Base { get() {} }\n\
+                 export class Cache { get() {} }\n\
+                 export default class { ping() {} }",
+            ),
+            (
+                "src/store.ts",
+                "import Pinger, { Db as Database } from './db';\n\
+                 import { Remote } from 'remote';\n\
+                 interface Log { info(): void }\n\
+                 class Store {\n\
+                   private db: Database; log?: Log; pinger = new Pinger(); far: Remote; seen = new Map();\n\
+                   get() { this.db.get(); }\n\
+                   end() { this.db.close(); this.log?.info(); this.pinger.ping(); }\n\
+                   none() { this.far.get(); this.seen.get(); }\n\
+                 }",
+            ),
+        ]);
+        assert_eq!(
+            edges(&g, EdgeKind::Calls),
+            [
+                pair("src/store.ts#Store", "src/db.ts#default"),
+                pair("src/store.ts#Store.end", "src/db.ts#Base.close"),
+                pair("src/store.ts#Store.end", "src/db.ts#default.ping"),
+                pair("src/store.ts#Store.end", "src/store.ts#Log.info"),
+                pair("src/store.ts#Store.get", "src/db.ts#Db.get"),
             ]
         );
     }

@@ -7,7 +7,7 @@ use super::{http, manifest, schema};
 use crate::lang::Lang;
 
 /// Bump when extraction changes; cached facts are then dropped.
-pub(super) const VERSION: &str = "2";
+pub(super) const VERSION: &str = "3";
 
 /// Stands for a runtime value inside a URL literal.
 pub(super) const DYNAMIC: char = '\0';

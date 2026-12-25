@@ -39,7 +39,8 @@ pub struct RawRef {
     /// languages use the prefixes of [`crate::outline`].
     pub module: Option<String>,
     pub member: bool,
-    /// Rust: `hint` is the inferred type of the receiver, trusted as-is.
+    /// `hint` is the inferred type of the receiver, trusted as-is (Rust, and
+    /// class fields in JavaScript, where `module` is what the type comes from).
     pub typed: bool,
 }
 
@@ -110,7 +111,7 @@ pub(crate) struct Scope {
     pub(crate) parent: Option<usize>,
     /// Rust local variable types, filled as parameters and `let`s are visited.
     types: HashMap<String, String>,
-    /// Rust struct fields: type name -> field -> type name.
+    /// Fields of Rust structs and JavaScript classes: type name -> field -> type name.
     fields: Rc<HashMap<String, HashMap<String, String>>>,
 }
 
@@ -187,10 +188,10 @@ pub(crate) fn extract_with(
     };
     let mut bindings = Bindings::default();
     let mut seen: HashMap<String, u32> = HashMap::new();
-    let fields = Rc::new(if lang == Lang::RUST {
-        rust_fields(&tree, src)
-    } else {
-        HashMap::new()
+    let fields = Rc::new(match lang {
+        Lang::RUST => rust_fields(&tree, src),
+        Lang::PYTHON => HashMap::new(),
+        _ => js_fields(&tree, src),
     });
     let mut scopes = vec![Scope {
         node: 0,
@@ -490,11 +491,16 @@ fn heritage_of(f: Ts, src: &str, scope: &Scope) -> Option<Target> {
     })
 }
 
-/// Rust type of a value expression: a typed local or a field of a known type.
+/// Type of a value expression: a field of a known type or, in Rust, a typed local.
 fn expr_type(n: Ts, src: &str, scope: &Scope) -> Option<String> {
     match n.kind() {
-        "self" | "Self" => scope.owner.clone(),
+        "self" | "Self" | "this" => scope.owner.clone(),
         "identifier" => scope.types.get(text(n, src)).cloned(),
+        "member_expression" => {
+            let owner = expr_type(field(n, "object")?, src, scope)?;
+            let name = text(field(n, "property")?, src);
+            scope.fields.get(&owner)?.get(name).cloned()
+        }
         "field_expression" => {
             let base = expr_type(field(n, "value")?, src, scope)?;
             let owner = if base == "Self" {
@@ -677,6 +683,110 @@ fn rust_fields(tree: &tree_sitter::Tree, src: &str) -> HashMap<String, HashMap<S
     }
 }
 
+/// Field types of every class in a JavaScript or TypeScript file: what a field or
+/// constructor property declares, else the one class it is assigned an instance of.
+fn js_fields(tree: &tree_sitter::Tree, src: &str) -> HashMap<String, HashMap<String, String>> {
+    let mut declared: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut assigned: HashMap<(String, String), Option<String>> = HashMap::new();
+    // Classes around the cursor, with their depth.
+    let mut classes: Vec<(usize, String)> = Vec::new();
+    let mut depth = 0;
+    let mut cursor = tree.walk();
+    loop {
+        let n = cursor.node();
+        while classes.last().is_some_and(|(d, _)| *d >= depth) {
+            classes.pop();
+        }
+        if matches!(
+            n.kind(),
+            "class_declaration" | "abstract_class_declaration" | "class"
+        ) {
+            let name = field(n, "name").map_or("default", |name| text(name, src));
+            classes.push((depth, name.to_owned()));
+        } else if let Some((_, class)) = classes.last() {
+            if let Some((name, annotated, ty)) = js_field(n, src) {
+                let name = text(name, src).to_owned();
+                if annotated {
+                    declared.entry(class.clone()).or_default().insert(name, ty);
+                } else {
+                    assigned
+                        .entry((class.clone(), name))
+                        .and_modify(|seen| {
+                            if seen.as_ref() != Some(&ty) {
+                                *seen = None;
+                            }
+                        })
+                        .or_insert(Some(ty.clone()));
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                for ((class, name), ty) in assigned {
+                    if let Some(ty) = ty {
+                        let fields = declared.entry(class).or_default();
+                        fields.entry(name).or_insert(ty);
+                    }
+                }
+                return declared;
+            }
+            depth -= 1;
+        }
+    }
+}
+
+/// Name and type of the class field `n` declares or assigns, and whether the type is annotated.
+fn js_field<'t>(n: Ts<'t>, src: &str) -> Option<(Ts<'t>, bool, String)> {
+    let (name, value) = match n.kind() {
+        "public_field_definition" | "field_definition" => (
+            field(n, "name").or_else(|| field(n, "property"))?,
+            field(n, "value"),
+        ),
+        // `constructor(private client: Client)` declares a field.
+        "required_parameter" | "optional_parameter" => {
+            let mut cursor = n.walk();
+            n.children(&mut cursor)
+                .any(|c| matches!(c.kind(), "accessibility_modifier" | "readonly"))
+                .then_some((field(n, "pattern")?, None))?
+        }
+        "assignment_expression" => {
+            let left = field(n, "left").filter(|l| l.kind() == "member_expression")?;
+            field(left, "object").filter(|o| o.kind() == "this")?;
+            (field(left, "property")?, field(n, "right"))
+        }
+        _ => return None,
+    };
+    if let Some(ty) = field(n, "type").and_then(|t| js_type(t, src)) {
+        return Some((name, true, ty));
+    }
+    let class = field(
+        value.filter(|v| v.kind() == "new_expression")?,
+        "constructor",
+    )?;
+    let class = (class.kind() == "identifier").then(|| short(text(class, src)))??;
+    Some((name, false, class))
+}
+
+/// The one named type of an annotation, `null` and `undefined` aside.
+fn js_type(n: Ts, src: &str) -> Option<String> {
+    match n.kind() {
+        "type_identifier" => short(text(n, src)),
+        "generic_type" => js_type(field(n, "name")?, src),
+        "type_annotation" | "union_type" => {
+            let mut types = named_children(n)
+                .into_iter()
+                .filter(|t| !matches!(text(*t, src), "null" | "undefined"));
+            let one = types.next()?;
+            types.next().is_none().then(|| js_type(one, src))?
+        }
+        _ => None,
+    }
+}
+
 fn python(n: Ts, src: &str, path: &str, scope: &Scope, frames: &[Frame]) -> Option<Item> {
     match n.kind() {
         "function_definition" => def(NodeKind::Function, n, src),
@@ -751,7 +861,14 @@ fn js(
                 heritage: Vec::new(),
             });
         }
-        "call_expression" => return target_of(field(n, "function")?, src, scope).map(Item::Call),
+        "call_expression" => {
+            let mut callee = field(n, "function")?;
+            // The grammar reads `await f<T>()` as a call of `await f`.
+            if callee.kind() == "await_expression" {
+                callee = callee.named_child(0)?;
+            }
+            return target_of(callee, src, scope).map(Item::Call);
+        }
         "new_expression" => return target_of(field(n, "constructor")?, src, scope).map(Item::Call),
         "import_statement" | "export_statement" => {
             return imports::js(n, src, path, aliases).map(Item::Imports);
@@ -999,6 +1116,7 @@ export interface I extends J { m(x: number): string; }
 export abstract class K extends Base implements I, L { m(x: number): string { return helper(x); } }
 export function helper(x: number): string { return new K().m(x); }
 export const arrow = (y: string): number => ns.fn(y);
+export const waits = async () => await helper<T>(1);
 type T = { a: number };
 enum En { A }
 export default class { run() { this.go(); } }
@@ -1014,6 +1132,7 @@ export default class { run() { this.go(); } }
                 (Method, "K.m"),
                 (Function, "helper"),
                 (Function, "arrow"),
+                (Function, "waits"),
                 (Type, "T"),
                 (Enum, "En"),
                 (Class, "default"),
@@ -1051,6 +1170,7 @@ export default class { run() { this.go(); } }
                 ("helper".into(), "m", None),
                 ("helper".into(), "K", None),
                 ("arrow".into(), "fn", Some("lib")),
+                ("waits".into(), "helper", None),
                 ("default.run".into(), "go", Some("default")),
             ]
         );

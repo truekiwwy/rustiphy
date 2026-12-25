@@ -96,7 +96,7 @@ fn exact_module(path: &str) -> String {
 }
 
 /// `pattern` matched against `spec`, returning the `*` capture when there is one.
-fn match_pattern<'a>(pattern: &str, spec: &'a str) -> Option<Option<&'a str>> {
+pub(crate) fn match_pattern<'a>(pattern: &str, spec: &'a str) -> Option<Option<&'a str>> {
     match pattern.split_once('*') {
         Some((prefix, suffix)) => {
             if spec.len() < prefix.len() + suffix.len()

@@ -136,6 +136,11 @@ impl Bindings {
                     else {
                         continue;
                     };
+                    if r.typed && lang != Lang::RUST {
+                        r.hint = Some(i.target.clone());
+                        r.module.clone_from(&i.module);
+                        continue;
+                    }
                     if !r.typed {
                         r.member = false;
                     }

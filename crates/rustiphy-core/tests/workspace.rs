@@ -232,7 +232,7 @@ fn ids_never_collide_and_local_indexes_stay_as_they_were() {
 
     let root = dir.path().join("one");
     let store = GraphStore::open_or_create(&GraphStore::default_path(&root)).unwrap();
-    assert_eq!(store.meta("schema_version").unwrap().as_deref(), Some("10"));
+    assert_eq!(store.meta("schema_version").unwrap().as_deref(), Some("11"));
     assert!(store.matches_disk(&root).unwrap().is_some());
     let stored = store.load_graph().unwrap().unwrap();
     assert_eq!(
@@ -573,6 +573,156 @@ fn packages_link_by_path_name_and_public_symbols() {
         ws.unresolved()["package name published by several repositories"],
         1
     );
+}
+
+const SDK_CLIENT: &str = "export class SdkClient {\n  async request<T>(path: string): Promise<T> { return fetch(path) as T; }\n  close() {}\n}\nexport class Other { request() {} }\n";
+
+/// Calls from `app/src/store.ts` to the methods of a client published by `sdk`.
+fn sdk_calls(store: &str) -> Vec<String> {
+    let dir = workspace(&[
+        (
+            "sdk/package.json",
+            r#"{"name":"@demo/sdk","main":"dist/index.js"}"#,
+        ),
+        ("sdk/src/index.ts", "export * from './client.js';\n"),
+        ("sdk/src/client.ts", SDK_CLIENT),
+        (
+            "app/package.json",
+            r#"{"name":"app","dependencies":{"@demo/sdk":"1.0.0"}}"#,
+        ),
+        ("app/src/store.ts", store),
+    ]);
+    links(&open(dir.path()))
+        .into_iter()
+        .filter_map(|l| {
+            let (from, to) = l.split_once(" -> sdk:src/client.ts::")?;
+            let from = from.strip_prefix("package_dep app:src/store.ts::")?;
+            to.contains('.').then(|| format!("{from} -> {to}"))
+        })
+        .collect()
+}
+
+#[test]
+fn calls_on_a_class_field_reach_the_sdk_method() {
+    let declared = "import { SdkClient } from '@demo/sdk';\nexport class Store {\n  private readonly client: SdkClient;\n  constructor(url: string) { this.client = new SdkClient(url); }\n  async load() { return await this.client.request<string>('/a'); }\n  lazy() { return () => this.client?.close(); }\n}\n";
+    assert_eq!(
+        sdk_calls(declared),
+        [
+            "Store.lazy -> SdkClient.close",
+            "Store.load -> SdkClient.request"
+        ]
+    );
+    let forms = [
+        // Optional, aliased, and only typed by what is assigned to it.
+        "import type { SdkClient } from '@demo/sdk';\nexport class Store {\n  private client?: SdkClient | null;\n  load() { return this.client?.request('/a'); }\n}\n",
+        "import { SdkClient as Sdk } from '@demo/sdk';\nexport class Store {\n  #client = new Sdk();\n  load() { return this.#client.request('/a'); }\n}\n",
+        "import { SdkClient } from '@demo/sdk';\nexport class Store {\n  client;\n  constructor() { this.client = new SdkClient(); }\n  load() { return this.client.request('/a'); }\n}\n",
+        "import { SdkClient } from '@demo/sdk';\nexport class Store {\n  constructor(private client: SdkClient) {}\n  load() { return this.client.request('/a'); }\n}\n",
+    ];
+    for store in forms {
+        assert_eq!(
+            sdk_calls(store),
+            ["Store.load -> SdkClient.request"],
+            "{store}"
+        );
+    }
+}
+
+#[test]
+fn calls_on_a_field_of_another_type_do_not_reach_the_sdk() {
+    let decoys = [
+        // No type, a global type, two types, a method the class lacks, a plain parameter.
+        "import { SdkClient } from '@demo/sdk';\nexport class Store {\n  client;\n  load() { return this.client.request('/a'); }\n}\n",
+        "import { SdkClient } from '@demo/sdk';\nexport class Store {\n  client: Map<string, SdkClient>;\n  load() { return this.client.request('/a'); }\n}\n",
+        "import { SdkClient, Other } from '@demo/sdk';\nexport class Store {\n  client;\n  a() { this.client = new SdkClient(); }\n  b() { this.client = new Other(); }\n  load() { return this.client.request('/a'); }\n}\n",
+        "import { SdkClient } from '@demo/sdk';\nexport class Store {\n  client: SdkClient;\n  load() { return this.client.missing('/a'); }\n}\n",
+        "import { SdkClient } from '@demo/sdk';\nexport class Store {\n  constructor(client: SdkClient) {}\n  load() { return this.client.request('/a'); }\n}\n",
+    ];
+    for store in decoys {
+        assert_eq!(sdk_calls(store), [""; 0], "{store}");
+    }
+}
+
+#[test]
+fn package_subpaths_link_to_the_sources_behind_exports() {
+    let manifest = r#"{
+        "name": "@demo/kit",
+        "main": "./dist/index.js",
+        "exports": {
+            ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+            "./booking": { "types": "./dist/booking/index.d.ts", "default": "./dist/booking/index.js" },
+            "./theme": { "import": { "types": "./dist/look/theme-entry.d.ts", "default": "./dist/look/theme-entry.js" } },
+            "./hooks/*": "./dist/hooks/*.js",
+            "./hooks/internal/*": null,
+            "./raw": "./lib/raw.js"
+        }
+    }"#;
+    let dir = workspace(&[
+        ("kit/package.json", manifest),
+        ("kit/src/index.ts", "export const Root = () => null;\n"),
+        (
+            "kit/src/booking/index.ts",
+            "export * from './panel.js';\nexport type { Slot } from './types.js';\n",
+        ),
+        (
+            "kit/src/booking/panel.tsx",
+            "export function Panel() { return null; }\nexport function Hidden() { return null; }\n",
+        ),
+        (
+            "kit/src/booking/types.ts",
+            "export interface Slot { at: string }\n",
+        ),
+        (
+            "kit/src/look/theme-entry.ts",
+            "export function useTheme() {}\n",
+        ),
+        (
+            "kit/src/hooks/use-slot.ts",
+            "export function useSlot() {}\n",
+        ),
+        (
+            "kit/src/hooks/internal/secret.ts",
+            "export function secret() {}\n",
+        ),
+        ("kit/src/private.ts", "export function hiddenAway() {}\n"),
+        ("kit/lib/raw.js", "export function raw() {}\n"),
+        ("plain/package.json", r#"{"name":"plain"}"#),
+        ("plain/lib/text.js", "export function slug() {}\n"),
+        (
+            "app/package.json",
+            r#"{"name":"app","dependencies":{"@demo/kit":"1.0.0","plain":"1.0.0"}}"#,
+        ),
+        (
+            "app/src/page.tsx",
+            "import { Panel, type Slot } from '@demo/kit/booking';\nimport { useTheme } from '@demo/kit/theme';\nimport { useSlot } from '@demo/kit/hooks/use-slot';\nimport { raw } from '@demo/kit/raw';\nimport { slug } from 'plain/lib/text.js';\nexport function Page() {\n  useTheme(); useSlot(); raw(); slug();\n  return <Panel />;\n}\n",
+        ),
+        // Not exported, excluded, missing, or a local alias that looks like the package.
+        (
+            "app/src/decoys.ts",
+            "import { hiddenAway } from '@demo/kit/private';\nimport { secret } from '@demo/kit/hooks/internal/secret';\nimport { Panel } from '@demo/kit/missing';\nimport { Nope } from '@demo/kit/booking';\nimport { other } from '@/plain/lib/other';\nexport function go() { hiddenAway(); secret(); Panel(); Nope(); other(); }\n",
+        ),
+        ("plain/lib/other.js", "export function other() {}\n"),
+        ("app/plain/lib/other.ts", "export function other() {}\n"),
+    ]);
+    let kit = |from: &str, to: &str| format!("package_dep app:{from} -> {to}");
+    let mut expected = vec![
+        kit("package.json", "kit:package.json"),
+        kit("package.json", "plain:package.json"),
+        kit("src/page.tsx", "kit:src/booking/types.ts::Slot"),
+    ];
+    for from in ["src/page.tsx", "src/page.tsx::Page"] {
+        for to in [
+            "kit:lib/raw.js::raw",
+            "kit:src/booking/panel.tsx::Panel",
+            "kit:src/hooks/use-slot.ts::useSlot",
+            "kit:src/look/theme-entry.ts::useTheme",
+            "plain:lib/text.js::slug",
+        ] {
+            expected.push(kit(from, to));
+        }
+    }
+    expected.sort();
+    assert_eq!(links(&open(dir.path())), expected);
 }
 
 #[test]

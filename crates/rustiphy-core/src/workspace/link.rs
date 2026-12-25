@@ -9,6 +9,7 @@ use super::manifest::{Dependency, Ecosystem, Manifest};
 use super::{Repo, global_id, global_path};
 use crate::graph::CodeGraph;
 use crate::imports::{DEFAULT, STAR, is_module, strip_index};
+use crate::jsconfig::strip_js_ext;
 use crate::lang::Lang;
 use crate::model::{EdgeKind, MAX_PATH_BYTES, Node, NodeKind};
 use crate::outline::{PACKAGE, file_node, join_path};
@@ -318,7 +319,7 @@ impl<'r> Linker<'r> {
             .filter_map(|e| join_path(to_rel, e))
             .chain(entry_names(home))
             .find(|e| owner.has_file(e));
-        let mut modules: HashMap<&str, Option<&str>> = HashMap::new();
+        let mut modules: HashMap<&str, Option<String>> = HashMap::new();
         let mut found = Vec::new();
         for (path, state) in &user.files {
             if !state.lang.shares_symbols_with(family) || !within(path, scope) {
@@ -340,11 +341,27 @@ impl<'r> Linker<'r> {
                             .then(|| crate_root_symbol(owner, home, &r.target))
                             .flatten()
                     }
-                    Ecosystem::Npm => (r.module.as_deref() == Some(npm_module))
-                        .then(|| owner.exposed(entry.as_deref()?, &r.target))
-                        .flatten(),
+                    Ecosystem::Npm => r.module.as_deref().and_then(|m| {
+                        let sub = m.strip_prefix(npm_module)?;
+                        let file = if sub.is_empty() {
+                            entry.as_deref()
+                        } else {
+                            let sub = sub.strip_prefix('/')?;
+                            let found = modules.entry(m).or_insert_with(|| {
+                                // `@/ui/button` reads like a package named `ui`.
+                                let own = user.files().any(|f| is_module(f, m));
+                                (!own).then(|| subpath_file(owner, to_rel, provided, sub))?
+                            });
+                            found.as_deref()
+                        }?;
+                        if r.typed {
+                            let ty = owner.exposed(file, r.hint.as_deref()?)?;
+                            return owner.member(ty, &r.target, r.kind);
+                        }
+                        owner.exposed(file, &r.target)
+                    }),
                     _ => r.module.as_deref().and_then(|m| {
-                        let file = *modules.entry(m).or_insert_with(|| {
+                        let file = modules.entry(m).or_insert_with(|| {
                             if m.starts_with('/')
                                 || m.is_empty()
                                 || user.files().any(|f| is_module(f, m))
@@ -358,8 +375,9 @@ impl<'r> Linker<'r> {
                                     .files()
                                     .filter(|f| dirs.iter().any(|d| is_module(f, d))),
                             )
+                            .map(str::to_owned)
                         });
-                        owner.exposed(file?, &r.target)
+                        owner.exposed(file.as_deref()?, &r.target)
                     }),
                 };
                 let (Some(target), crate::extract::RefSource::Local(i)) = (target, &r.source)
@@ -370,12 +388,15 @@ impl<'r> Linker<'r> {
                 found.push((
                     self.id(repo, from),
                     self.id(to, &owner.graph()[target]),
-                    path,
+                    if r.typed {
+                        format!("{path} calls it on a type from {}", dep.name)
+                    } else {
+                        format!("{path} imports it from {}", dep.name)
+                    },
                 ));
             }
         }
-        for (from, target, path) in found {
-            let proof = format!("{path} imports it from {}", dep.name);
+        for (from, target, proof) in found {
             self.connect(from, target, EdgeKind::PackageDep, proof);
         }
     }
@@ -1006,12 +1027,46 @@ fn exported<'a>(facts: &'a Facts, name: &'a str) -> Option<&'a str> {
     }
 }
 
+/// Source file behind the subpath `sub` of the npm package described at `to_rel`.
+fn subpath_file(g: &CodeGraph, to_rel: &str, provided: &Manifest, sub: &str) -> Option<String> {
+    let files = provided.subpath_files(sub);
+    let exact = files.iter().filter_map(|f| join_path(to_rel, f));
+    let sources = files.iter().flat_map(|f| {
+        let stem = strip_js_ext(f.trim_start_matches("./"));
+        let stem = strip_index(stem.strip_suffix(".d").unwrap_or(stem));
+        let mut stems = vec![stem.to_owned()];
+        // `dist/esm/a.js` is built from `src/a.ts` or `a.ts`.
+        let mut rest = stem;
+        while let Some((dir, inner)) = rest.split_once('/') {
+            if !BUILD_DIRS.contains(&dir) {
+                break;
+            }
+            rest = inner;
+        }
+        if rest != stem {
+            stems.extend([format!("src/{rest}"), rest.to_owned()]);
+        }
+        stems.into_iter().flat_map(move |stem| {
+            ["", "/index"].into_iter().flat_map(move |index| {
+                let stem = format!("{stem}{index}");
+                JS_SOURCES
+                    .iter()
+                    .filter_map(move |ext| join_path(to_rel, &format!("{stem}.{ext}")))
+            })
+        })
+    });
+    exact.chain(sources).find(|f| g.has_file(f))
+}
+
+const JS_SOURCES: [&str; 5] = ["ts", "tsx", "js", "jsx", "mjs"];
+const BUILD_DIRS: [&str; 7] = ["dist", "build", "lib", "out", "es", "esm", "cjs"];
+
 /// Usual sources of a package whose manifest points at build output.
 fn entry_names(home: &str) -> impl Iterator<Item = String> + '_ {
     ["src/index", "index", "lib/index"]
         .into_iter()
         .flat_map(move |stem| {
-            ["ts", "tsx", "js", "jsx", "mjs"]
+            JS_SOURCES
                 .into_iter()
                 .map(move |ext| join(home, &format!("{stem}.{ext}"))[1..].to_owned())
         })

@@ -3,6 +3,10 @@
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, TableLike};
 
+use crate::imports::strip_index;
+use crate::jsconfig::{match_pattern, strip_js_ext};
+use crate::model::MAX_PATH_BYTES;
+
 pub(super) const NAMES: &[&str] = &["Cargo.toml", "package.json", "pyproject.toml", "go.mod"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -20,6 +24,9 @@ pub(super) struct Manifest {
     pub name: Option<String>,
     /// JavaScript entry files, relative to the manifest.
     pub entries: Vec<String>,
+    /// JavaScript `exports` other than the root: `(subpath, files)`, where both may
+    /// hold a `*`. `None` when the manifest has none: any file can be imported.
+    pub subpaths: Option<Vec<(String, Vec<String>)>>,
     pub deps: Vec<Dependency>,
 }
 
@@ -31,6 +38,27 @@ pub(super) struct Dependency {
     pub import: String,
     /// Directory of a local dependency, relative to the manifest.
     pub path: Option<String>,
+}
+
+impl Manifest {
+    /// Files `sub` of a npm package may stand for, relative to the manifest.
+    pub fn subpath_files(&self, sub: &str) -> Vec<String> {
+        let Some(subpaths) = &self.subpaths else {
+            return vec![sub.to_owned()];
+        };
+        // As Node.js does: an exact key, else the pattern with the longest prefix.
+        let best = subpaths
+            .iter()
+            .filter_map(|(key, files)| Some((key, match_pattern(key, sub)?, files)))
+            .max_by_key(|(key, ..)| key.find('*').unwrap_or(usize::MAX));
+        let Some((_, star, files)) = best else {
+            return Vec::new();
+        };
+        files
+            .iter()
+            .map(|f| f.replace('*', star.unwrap_or_default()))
+            .collect()
+    }
 }
 
 /// `None` when the file does not parse: a broken manifest links nothing.
@@ -70,6 +98,7 @@ fn cargo(src: &str) -> Option<Manifest> {
         ecosystem: Ecosystem::Cargo,
         name: string(&doc, &["package", "name"]),
         entries: Vec::new(),
+        subpaths: None,
         deps,
     })
 }
@@ -119,12 +148,37 @@ fn npm(src: &str) -> Option<Manifest> {
         }
         _ => {}
     }
+    let subpaths = (!doc["exports"].is_null()).then(|| {
+        let keys = doc["exports"].as_object().into_iter().flatten();
+        keys.filter_map(|(key, target)| {
+            // Written as imports are read: no extension, no `index`.
+            let sub = strip_index(strip_js_ext(key.strip_prefix("./")?));
+            let mut files = Vec::new();
+            export_files(target, &mut files);
+            Some((sub.to_owned(), files))
+        })
+        .collect()
+    });
     Some(Manifest {
         ecosystem: Ecosystem::Npm,
         name: doc["name"].as_str().map(str::to_owned),
         entries,
+        subpaths,
         deps,
     })
+}
+
+/// Every file an `exports` target names, whatever the conditions; none for `null`.
+fn export_files(target: &serde_json::Value, out: &mut Vec<String>) {
+    match target {
+        // Each `*` takes a copy of the imported path: no real target is this long.
+        serde_json::Value::String(file) if file.len() <= MAX_PATH_BYTES => out.push(file.clone()),
+        serde_json::Value::Array(all) => all.iter().for_each(|t| export_files(t, out)),
+        serde_json::Value::Object(conditions) => {
+            conditions.values().for_each(|t| export_files(t, out));
+        }
+        _ => {}
+    }
 }
 
 fn python(src: &str) -> Option<Manifest> {
@@ -178,6 +232,7 @@ fn python(src: &str) -> Option<Manifest> {
         ecosystem: Ecosystem::Python,
         name: name.map(|n| python_name(&n)),
         entries: Vec::new(),
+        subpaths: None,
         deps: names
             .into_iter()
             .map(|(name, path)| Dependency {
@@ -231,6 +286,7 @@ fn go(src: &str) -> Manifest {
         ecosystem: Ecosystem::Go,
         name,
         entries: Vec::new(),
+        subpaths: None,
         deps: deps
             .into_iter()
             .map(|name| Dependency {
