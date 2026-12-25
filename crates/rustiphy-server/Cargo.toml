@@ -21,6 +21,7 @@ getrandom.workspace = true
 hmac.workspace = true
 ignore.workspace = true
 petgraph.workspace = true
+rayon.workspace = true
 redb.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["form"] }

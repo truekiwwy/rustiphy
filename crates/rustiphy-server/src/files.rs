@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use ignore::overrides::{Override, OverrideBuilder};
+use rayon::prelude::*;
 use regex::Regex;
 use rustiphy_core::scan::{is_indexable, read_source, walk_files};
 
@@ -13,6 +14,8 @@ const MAX_MATCHES: usize = 50;
 const MAX_PATHS: usize = 200;
 const MAX_OUTPUT_BYTES: usize = 8 * 1024;
 const MAX_LINE_CHARS: usize = 200;
+/// Files read ahead of the answer: enough to feed every core, little to waste.
+const SEARCH_BATCH: usize = 256;
 const MAX_SLICE_BYTES: usize = 16 * 1024;
 /// Keeps a file without line breaks from being loaded whole.
 const MAX_SLICE_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -65,32 +68,50 @@ impl Rows {
 }
 
 /// Matching lines of the text files under `targets`, as `path:line: content`.
-// shortcut: sequential and unindexed, go parallel if large repositories make it slow.
+/// Files are read in parallel, one batch at a time: rows keep the walk order and
+/// a full answer stops the walk.
 pub(crate) fn search(targets: &[(String, PathBuf)], pattern: &Regex) -> (String, Option<String>) {
     let mut rows = Rows::new(MAX_MATCHES);
     let hint = "narrow the query or set repo";
     for (prefix, root) in targets {
-        for (rel, abs) in walk_files(root, None) {
-            if is_sensitive(&rel) {
-                continue;
+        let mut files = walk_files(root, None).filter(|(rel, _)| !is_sensitive(rel));
+        loop {
+            let batch: Vec<_> = files.by_ref().take(SEARCH_BATCH).collect();
+            if batch.is_empty() {
+                break;
             }
-            // Binary, oversized and minified files are refused here.
-            let Ok(src) = read_source(&abs) else { continue };
-            for (i, line) in src.lines().enumerate() {
-                if !pattern.is_match(line) {
-                    continue;
-                }
-                let (shown, more) = match line.char_indices().nth(MAX_LINE_CHARS) {
-                    Some((end, _)) => (&line[..end], "..."),
-                    None => (line, ""),
-                };
-                if !rows.push(&format!("{prefix}{rel}:{}: {shown}{more}", i + 1)) {
+            let found: Vec<Vec<String>> = batch
+                .par_iter()
+                .map(|(rel, abs)| matches_in(&format!("{prefix}{rel}"), abs, pattern))
+                .collect();
+            for row in found.iter().flatten() {
+                if !rows.push(row) {
                     return rows.done(false, hint);
                 }
             }
         }
     }
     rows.done(true, hint)
+}
+
+/// Rows of one file, one more than an answer holds at most so a cut shows.
+fn matches_in(path: &str, abs: &Path, pattern: &Regex) -> Vec<String> {
+    // Binary, oversized and minified files are refused here.
+    let Ok(src) = read_source(abs) else {
+        return Vec::new();
+    };
+    src.lines()
+        .enumerate()
+        .filter(|(_, line)| pattern.is_match(line))
+        .take(MAX_MATCHES + 1)
+        .map(|(i, line)| {
+            let (shown, more) = match line.char_indices().nth(MAX_LINE_CHARS) {
+                Some((end, _)) => (&line[..end], "..."),
+                None => (line, ""),
+            };
+            format!("{path}:{}: {shown}{more}", i + 1)
+        })
+        .collect()
 }
 
 pub(crate) fn glob(pattern: &str) -> Result<Override, String> {
@@ -250,6 +271,23 @@ mod tests {
         let (text, note) = list(&targets, None, None);
         assert_eq!(text.lines().count(), MAX_PATHS);
         assert!(note.is_some());
+    }
+
+    #[test]
+    fn search_keeps_walk_order_across_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..SEARCH_BATCH * 3 {
+            let text = if i % 20 == 0 { "hit\n" } else { "miss\n" };
+            fs::write(dir.path().join(format!("f{i:04}")), text).unwrap();
+        }
+        let targets = vec![(String::new(), dir.path().to_path_buf())];
+        let (text, note) = search(&targets, &Regex::new("hit").unwrap());
+        let expected: String = (0..SEARCH_BATCH * 3)
+            .step_by(20)
+            .map(|i| format!("f{i:04}:1: hit\n"))
+            .collect();
+        assert_eq!(text, expected);
+        assert_eq!(note, None);
     }
 
     #[test]

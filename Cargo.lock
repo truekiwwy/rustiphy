@@ -1798,6 +1798,7 @@ dependencies = [
  "hmac",
  "ignore",
  "petgraph",
+ "rayon",
  "redb",
  "regex",
  "reqwest",
