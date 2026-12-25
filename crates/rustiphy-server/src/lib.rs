@@ -11,6 +11,7 @@ mod billing;
 pub mod config;
 mod crypto;
 mod error;
+mod files;
 mod git;
 mod http;
 mod limit;

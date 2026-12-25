@@ -234,7 +234,7 @@ Or add the JSON equivalent to `~/.claude.json` or a project `.mcp.json`:
 `rustiphy mcp [PATH]` indexes the current directory when PATH is omitted and keeps the
 graph current with a file watcher.
 
-The MCP server exposes `get_architecture_map`, `search_symbols`, `get_context_slice`, `get_symbol_source`, `get_file_skeleton` and `find_callers`.
+The MCP server exposes `get_architecture_map`, `search_symbols`, `get_context_slice`, `get_symbol_source`, `get_file_skeleton` and `find_callers`, plus three plain text tools: `search_code`, `list_files` and `read_slice`.
 
 - `get_file_skeleton` takes `token_budget` (default 3000); longer skeletons are cut at a
   line boundary with a note.
@@ -246,6 +246,12 @@ The MCP server exposes `get_architecture_map`, `search_symbols`, `get_context_sl
 - `get_context_slice` and `find_callers` answer in a compact format: symbols grouped by
   file, then edges as `from>to` or `to<from`. Pass `verbose: true` to `get_context_slice`
   for one full row per symbol and edge, with communities.
+- `search_code` takes a regex `query` and returns `path:line: content`, at most 50 matches and 8 KB,
+  with lines cut at 200 characters. `list_files` takes `glob` and `max_depth` and returns at most 200
+  paths and 8 KB. Both honor `.gitignore`, skip hidden files and take `repo` in a workspace.
+- `read_slice` takes `file`, `start`, `end` and `line_numbers`, and returns at most 16 KB.
+- On the HTTP server, a key with read access can search and read every non-ignored text file of the
+  repositories it sees. Common key and `.env` file names are skipped; keep secrets out of git anyway.
 - A name shared by more than 5 symbols returns the list of ids to choose from.
 - Limits per call: `depth` 6, `limit` 100, `max_lines` 1000, `token_budget` 100 to 8000, `symbols` 32, `max_communities` 100, `query` 500 bytes.
   Unknown parameters are refused.

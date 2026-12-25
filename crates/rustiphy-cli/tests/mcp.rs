@@ -171,6 +171,9 @@ fn test_mcp_tools_end_to_end() {
             "get_context_slice",
             "get_file_skeleton",
             "get_symbol_source",
+            "list_files",
+            "read_slice",
+            "search_code",
             "search_symbols"
         ]
     );
@@ -178,6 +181,19 @@ fn test_mcp_tools_end_to_end() {
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
         assert!(!t["description"].as_str().unwrap().is_empty());
     }
+
+    let (err, found) = c.call("search_code", json!({"query": "pub fn check"}));
+    assert!(
+        !err && found[0] == "src/lib.rs:6: pub fn check(n: u32) -> u32 {\n",
+        "{found:?}"
+    );
+    let (err, listed) = c.call("list_files", json!({"glob": "*.rs", "max_depth": 1}));
+    assert!(!err && listed[0] == "secret.rs\n", "{listed:?}");
+    let range = json!({"file": "src/lib.rs", "start": 6, "end": 7});
+    let (err, lines) = c.call("read_slice", range);
+    assert!(!err && lines[0].ends_with("    n + 1\n"), "{lines:?}");
+    let (err, message) = c.call("search_code", json!({"query": "("}));
+    assert!(err && message[0].contains("invalid regex"), "{message:?}");
 
     let (err, map) = c.call("get_architecture_map", json!({}));
     assert!(!err && map[0].starts_with("# META: repo="), "{map:?}");

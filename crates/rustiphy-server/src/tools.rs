@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use petgraph::stable_graph::NodeIndex;
+use regex::Regex;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
@@ -23,6 +24,8 @@ use rustiphy_core::{CodeGraph, LanguageRegistry, Node, Workspace};
 use rustiphy_llm::cached_summaries;
 use serde::Deserialize;
 use serde_json::Value;
+
+use crate::files;
 
 /// Upper bounds on what one call may ask for, so no answer floods an agent's context.
 const MAX_DEPTH: usize = 6;
@@ -107,6 +110,27 @@ impl View {
     fn repo_ids(&self) -> String {
         let ids: Vec<&str> = self.repos().map(|(id, _)| id.as_str()).collect();
         ids.join(", ")
+    }
+
+    /// Folders the file tools may walk, each with the prefix of its paths.
+    fn targets(&self, repo: Option<&str>) -> Result<Vec<(String, PathBuf)>, String> {
+        match (&self.roots, repo) {
+            (Roots::One(root), None) => Ok(vec![(String::new(), root.clone())]),
+            (Roots::One(_), Some(_)) => {
+                Err("this graph holds a single repository; drop repo".to_owned())
+            }
+            (Roots::Many(roots), _) => {
+                let targets: Vec<_> = roots
+                    .iter()
+                    .filter(|(id, _)| repo.is_none_or(|r| r == id.as_str()))
+                    .map(|(id, root)| (format!("{id}:"), root.clone()))
+                    .collect();
+                if targets.is_empty() {
+                    return Err(format!("unknown repo; use one of {}", self.repo_ids()));
+                }
+                Ok(targets)
+            }
+        }
     }
 
     /// Rough size of the files a tool call names: what an agent would have
@@ -252,6 +276,57 @@ struct SearchParams {
     path: Option<String>,
     #[schemars(description = "Only this language or extension: rust, python, ts, go, cs")]
     lang: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CodeSearchParams {
+    #[schemars(description = "Regular expression, case-sensitive unless it starts with (?i)")]
+    query: String,
+    #[schemars(description = "Only this repository of a workspace")]
+    repo: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListParams {
+    #[schemars(description = "Gitignore-style filter such as *.rs or src/**/*.ts")]
+    glob: Option<String>,
+    #[schemars(description = "Folder levels to descend, 1 for the top level only")]
+    max_depth: Option<usize>,
+    #[schemars(description = "Only this repository of a workspace")]
+    repo: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReadParams {
+    #[schemars(description = "File path relative to the repository root")]
+    file: String,
+    #[schemars(description = "First line, from 1")]
+    start: usize,
+    #[schemars(description = "Last line, included")]
+    end: usize,
+    #[schemars(description = "Prefix each line with its number (default false)")]
+    line_numbers: Option<bool>,
+}
+
+/// The text, then what was left out of it, if anything.
+fn answer(text: String, note: Option<String>) -> Result<CallToolResult, McpError> {
+    let blocks = std::iter::once(text).chain(note);
+    Ok(CallToolResult::success(
+        blocks.map(ContentBlock::text).collect(),
+    ))
+}
+
+/// Walking a repository would stall the other requests of an async worker.
+async fn blocking(
+    work: impl FnOnce() -> (String, Option<String>) + Send + 'static,
+) -> Result<CallToolResult, McpError> {
+    let (text, note) = tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    answer(text, note)
 }
 
 fn ok(text: String) -> Result<CallToolResult, McpError> {
@@ -519,6 +594,68 @@ impl RustiphyMcp {
             p.limit.unwrap_or(20).min(MAX_ROWS),
         ))
     }
+
+    #[tool(
+        description = "Grep the repository text (regex), gitignore-aware: path:line: content, at most 50 matches. For names and signatures use search_symbols."
+    )]
+    async fn search_code(
+        &self,
+        Parameters(p): Parameters<CodeSearchParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if p.query.is_empty() || p.query.len() > MAX_QUERY_BYTES {
+            return fail(format!("query must hold 1 to {MAX_QUERY_BYTES} bytes"));
+        }
+        let pattern = match Regex::new(&p.query) {
+            Ok(pattern) => pattern,
+            Err(e) => return fail(format!("invalid regex, escape literal symbols: {e}")),
+        };
+        let targets = match self.read().targets(p.repo.as_deref()) {
+            Ok(targets) => targets,
+            Err(msg) => return fail(msg),
+        };
+        blocking(move || files::search(&targets, &pattern)).await
+    }
+
+    #[tool(
+        description = "List files, gitignore-aware, one path per line, at most 200. Use instead of ls or find."
+    )]
+    async fn list_files(
+        &self,
+        Parameters(p): Parameters<ListParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let glob = match p.glob.as_deref().map(files::glob).transpose() {
+            Ok(glob) => glob,
+            Err(msg) => return fail(msg),
+        };
+        let targets = match self.read().targets(p.repo.as_deref()) {
+            Ok(targets) => targets,
+            Err(msg) => return fail(msg),
+        };
+        blocking(move || files::list(&targets, glob.as_ref(), p.max_depth)).await
+    }
+
+    #[tool(
+        description = "Read lines start to end of one file. Use for text that is not a symbol; otherwise get_symbol_source."
+    )]
+    async fn read_slice(
+        &self,
+        Parameters(p): Parameters<ReadParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let (root, file) = match self.read().locate(&p.file) {
+            Ok(found) => found,
+            Err(msg) => return fail(msg),
+        };
+        match files::read(
+            &root,
+            &file,
+            p.start,
+            p.end,
+            p.line_numbers.unwrap_or(false),
+        ) {
+            Ok((text, note)) => answer(text, note),
+            Err(msg) => fail(msg),
+        }
+    }
 }
 
 #[tool_handler]
@@ -528,7 +665,8 @@ impl ServerHandler for RustiphyMcp {
             "Code graph of this repository, kept current as files change. Start with \
              get_architecture_map, locate code with search_symbols, read it with \
              get_symbol_source, get_context_slice or get_file_skeleton instead of whole \
-             files, and run find_callers before changing a signature."
+             files, and run find_callers before changing a signature. For plain text use \
+             search_code, list_files and read_slice."
                 .to_owned();
         let view = self.read();
         if view.repos().next().is_some() {

@@ -339,7 +339,7 @@ async fn mcp_over_http_shows_a_key_its_repositories_only() {
     assert_eq!(r["result"]["serverInfo"]["name"], "rustiphy", "{r}");
     let r = t.rpc(&all, "/mcp/main", "tools/list", json!({})).await;
     let r: Value = r.json().await.unwrap();
-    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 6, "{r}");
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 9, "{r}");
     let (_, source) = t
         .tool(&all, "get_symbol_source", json!({"symbol": "charge_card"}))
         .await;
@@ -361,13 +361,26 @@ async fn mcp_over_http_shows_a_key_its_repositories_only() {
             ("find_callers", json!({"symbol": vault_id})),
             ("search_symbols", json!({"query": "open"})),
             ("get_architecture_map", json!({})),
+            (
+                "read_slice",
+                json!({"file": "vault:src/lib.rs", "start": 1, "end": 9}),
+            ),
+            (
+                "search_code",
+                json!({"query": "open_vault", "repo": "vault"}),
+            ),
+            ("search_code", json!({"query": "combination"})),
+            ("list_files", json!({})),
         ] {
             let (refused, text) = t.tool(key, tool, arguments.clone()).await;
             assert!(
                 !text.contains("combination") && !text.contains("fn open"),
                 "{text}"
             );
-            if arguments != json!({}) && tool != "search_symbols" {
+            // A search across the visible repositories succeeds and finds nothing.
+            let finds_nothing =
+                tool == "search_symbols" || arguments == json!({"query": "combination"});
+            if arguments != json!({}) && !finds_nothing {
                 assert!(refused, "{tool} {arguments}: {text}");
             } else {
                 assert!(!text.contains("vault"), "{text}");
@@ -402,7 +415,14 @@ async fn mcp_over_http_shows_a_key_its_repositories_only() {
             .tool(&scoped, "get_file_skeleton", json!({"file": file}))
             .await;
         assert!(refused && !text.contains("combination"), "{file}: {text}");
+        let range = json!({"file": file, "start": 1, "end": 9});
+        let (refused, text) = t.tool(&scoped, "read_slice", range).await;
+        assert!(refused && !text.contains("combination"), "{file}: {text}");
     }
+    let (_, found) = t
+        .tool(&scoped, "search_code", json!({"query": "apply_fee\\("}))
+        .await;
+    assert!(found.contains("api:src/lib.rs:"), "{found}");
     for path in ["/mcp/..%2Fglobex", "/mcp/missing"] {
         let r = t.rpc(&all, path, "tools/list", json!({})).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");

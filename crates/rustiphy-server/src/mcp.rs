@@ -58,8 +58,9 @@ impl ServerHandler for Gateway {
                 "Code graph of a workspace of several repositories, updated on push. Start with \
                  get_architecture_map, locate code with search_symbols, read it with \
                  get_symbol_source, get_context_slice or get_file_skeleton, and run find_callers \
-                 before changing a signature. Paths read repo:path, ids repo:path::symbol, HTTP \
-                 routes repo:path::GET /x.",
+                 before changing a signature. For plain text use search_code, list_files and \
+                 read_slice. Paths read repo:path, ids repo:path::symbol, HTTP routes \
+                 repo:path::GET /x.",
             )
     }
 

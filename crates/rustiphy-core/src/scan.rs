@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ignore::{Walk, WalkBuilder};
+use ignore::WalkBuilder;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -188,7 +188,7 @@ pub fn source_files(
     }
     let mut found = Vec::new();
     let mut errors = Vec::new();
-    for entry in walker(root, None) {
+    for entry in walker(root, None).build() {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -214,6 +214,7 @@ pub fn source_files(
 /// Every file under `root` whose name satisfies `wanted`, sorted: `(relative path, path)`.
 pub(crate) fn named_files(root: &Path, wanted: impl Fn(&str) -> bool) -> Vec<(String, PathBuf)> {
     let mut found: Vec<(String, PathBuf)> = walker(root, None)
+        .build()
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .filter(|e| e.file_name().to_str().is_some_and(&wanted))
@@ -233,35 +234,51 @@ pub fn is_excluded(rel: &str) -> bool {
 /// to it, so nested `.gitignore` files apply at the cost of a few `readdir`.
 pub fn is_indexable(root: &Path, rel: &str) -> bool {
     walker(root, Some(rel.to_owned()))
+        .build()
         .filter_map(Result::ok)
         .any(|e| e.file_type().is_some_and(|t| t.is_file()) && relative(root, e.path()) == rel)
 }
 
-fn walker(root: &Path, only: Option<String>) -> Walk {
+/// Every file a scan would visit, code or not, in name order: `(relative path, path)`.
+/// Lazy, so a caller with enough answers stops the walk.
+pub fn walk_files(
+    root: &Path,
+    max_depth: Option<usize>,
+) -> impl Iterator<Item = (String, PathBuf)> {
     let base = root.to_path_buf();
-    WalkBuilder::new(root)
-        .require_git(false)
-        .filter_entry(move |e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-            if is_dir
-                && e.file_name()
-                    .to_str()
-                    .is_some_and(|n| EXCLUDED_DIRS.contains(&n))
-            {
-                return false;
-            }
-            only.as_deref().is_none_or(|target| {
-                let rel = relative(&base, e.path());
-                target == rel
-                    || target
-                        .strip_prefix(rel.as_str())
-                        .is_some_and(|r| r.starts_with('/'))
-            })
-        })
+    walker(root, None)
+        .max_depth(max_depth)
+        .sort_by_file_name(|a, b| a.cmp(b))
         .build()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .map(move |e| (relative(&base, e.path()), e.into_path()))
+}
+
+fn walker(root: &Path, only: Option<String>) -> WalkBuilder {
+    let base = root.to_path_buf();
+    let mut builder = WalkBuilder::new(root);
+    builder.require_git(false).filter_entry(move |e| {
+        if e.depth() == 0 {
+            return true;
+        }
+        let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+        if is_dir
+            && e.file_name()
+                .to_str()
+                .is_some_and(|n| EXCLUDED_DIRS.contains(&n))
+        {
+            return false;
+        }
+        only.as_deref().is_none_or(|target| {
+            let rel = relative(&base, e.path());
+            target == rel
+                || target
+                    .strip_prefix(rel.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+        })
+    });
+    builder
 }
 
 fn is_minified(abs: &Path, bytes: &[u8]) -> bool {
