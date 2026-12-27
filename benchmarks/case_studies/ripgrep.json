@@ -1,0 +1,11 @@
+[{"tool":"find_callers","args":{"symbol":"HiArgs::matcher","depth":1}},
+{"shell":["rg","--color=never","-n","-M","200","\\bmatcher\\(\\)"]},
+{"tool":"get_file_skeleton","args":{"file":"crates/core/flags/hiargs.rs"}},
+{"read":"crates/core/flags/hiargs.rs"},
+{"tool":"search_code","args":{"query":"matcher"}},
+{"shell":["rg","--color=never","-n","-M","200","matcher"]},
+{"tool":"search_code","args":{"query":"zzz_absent_pattern"}},
+{"shell":["rg","--color=never","-n","-M","200","zzz_absent_pattern"]},
+{"tool":"list_files","args":{"glob":"*.rs"}},
+{"shell":["fd","--color=never","-e","rs"]},
+{"tool":"read_slice","args":{"file":"crates/core/flags/hiargs.rs","start":386,"end":428}}]
