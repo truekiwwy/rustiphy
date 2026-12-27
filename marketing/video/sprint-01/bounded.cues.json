@@ -1,0 +1,27 @@
+[
+ {
+  "from": 0.3,
+  "to": 5.8,
+  "text": "Your agent searches for a common word. The whole output lands in its context."
+ },
+ {
+  "from": 6.2,
+  "to": 15.8,
+  "text": "In the zod repo, rg prints 2,100 lines for safeParse. That is 76,764 tokens."
+ },
+ {
+  "from": 16.2,
+  "to": 25.8,
+  "text": "search_code stops at 50 matches and says so. 1,361 tokens, and a partial answer."
+ },
+ {
+  "from": 26.2,
+  "to": 34.8,
+  "text": "On the vscode sources it takes 77 ms for a frequent pattern, 810 ms for one that is absent."
+ },
+ {
+  "from": 35.2,
+  "to": 44.8,
+  "text": "Need the full list? Use rg. Need a first look that stays small? Use this."
+ }
+]
