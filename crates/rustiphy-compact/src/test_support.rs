@@ -18,3 +18,10 @@ pub(crate) fn fixture() -> CodeGraph {
         .collect();
     CodeGraph::build(&files)
 }
+
+/// One function in a file whose name has a column separator and a line break in it.
+pub(crate) fn fixture_with_awkward_paths() -> CodeGraph {
+    let pipe = extract("a|b.rs", Lang::RUST, "pub fn f() {}\n").unwrap();
+    let newline = extract("c\nd.rs", Lang::RUST, "pub fn g() {}\n").unwrap();
+    CodeGraph::build(&[pipe, newline])
+}

@@ -40,7 +40,10 @@ pub fn architecture_map(
         .iter()
         .enumerate()
         .map(|(i, &(c, size))| {
-            let mut line = format!("c{i}|{size}|{}", labels.get(&c).map_or("", String::as_str));
+            let mut line = format!(
+                "c{i}|{size}|{}",
+                escape(labels.get(&c).map_or("", String::as_str))
+            );
             if let Some(sum) = summaries.community(c) {
                 line.push('|');
                 line.push_str(&escape(sum));
@@ -59,9 +62,9 @@ pub fn architecture_map(
                 .map_or_else(|| "-".to_owned(), |a| format!("c{a}"));
             format!(
                 "{}|{}|{comm}|{}:{}-{}|{}",
-                n.qualified_name,
+                escape(&n.qualified_name),
                 kind_label(n.kind),
-                n.path,
+                escape(&n.path),
                 n.start_line,
                 n.end_line,
                 escape(&signature(n))
@@ -160,7 +163,7 @@ pub fn search_symbols(g: &CodeGraph, query: &str, filter: SearchFilter, limit: u
         let n = &graph[ix];
         out.push_str(&format!(
             "{}|{}|{}-{}|{}\n",
-            n.id,
+            escape(&n.id),
             kind_label(n.kind),
             n.start_line,
             n.end_line,
@@ -220,6 +223,18 @@ mod tests {
         let tight = architecture_map(&g, &Summaries::default(), "fixture", 20, 120);
         assert!(count_tokens(&tight) <= 120, "{tight}");
         assert!(tight.lines().count() < map.lines().count());
+    }
+
+    #[test]
+    fn awkward_paths_are_escaped_in_map_and_search() {
+        let g = crate::test_support::fixture_with_awkward_paths();
+        let out = search_symbols(&g, "f", SearchFilter::default(), 5);
+        assert!(out.contains("\na\\|b.rs#f|fn|1-1|pub fn f()\n"), "{out}");
+        let map = architecture_map(&g, &Summaries::default(), "r", 20, 10_000);
+        assert!(map.contains("\nf|fn|"), "{map}");
+        assert!(map.contains("|a\\|b.rs:1-1|pub fn f()\n"), "{map}");
+        assert!(map.contains("|c\\nd.rs:1-1|pub fn g()\n"), "{map}");
+        assert!(!map.contains("\nd.rs"), "{map}");
     }
 
     #[test]
