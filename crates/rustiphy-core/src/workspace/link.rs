@@ -7,12 +7,14 @@ use super::facts::{DYNAMIC, Facts, HttpCall, Reference, Route, Router};
 use super::http::join;
 use super::manifest::{Dependency, Ecosystem, Manifest};
 use super::{Repo, global_id, global_path};
+use crate::extract::{FieldType, RawRef};
 use crate::graph::CodeGraph;
 use crate::imports::{DEFAULT, STAR, is_module, strip_index};
 use crate::jsconfig::strip_js_ext;
 use crate::lang::Lang;
 use crate::model::{EdgeKind, MAX_PATH_BYTES, Node, NodeKind};
 use crate::outline::{PACKAGE, file_node, join_path};
+use petgraph::stable_graph::NodeIndex;
 
 /// A node the local indexes do not hold: a route, an operation, a manifest.
 #[derive(Debug, Clone)]
@@ -321,79 +323,104 @@ impl<'r> Linker<'r> {
             .find(|e| owner.has_file(e));
         let mut modules: HashMap<&str, Option<String>> = HashMap::new();
         let mut found = Vec::new();
-        for (path, state) in &user.files {
-            if !state.lang.shares_symbols_with(family) || !within(path, scope) {
-                continue;
-            }
-            // Rust calls lose the crate they were imported from: `use` names it.
-            let used: HashSet<&str> = state
-                .refs
-                .iter()
-                .filter(|r| r.kind == EdgeKind::Imports && r.hint.as_deref() == Some(&dep.import))
-                .map(|r| r.target.as_str())
-                .collect();
-            for r in &state.refs {
-                let target = match provided.ecosystem {
-                    Ecosystem::Cargo => {
-                        let direct = r.hint.as_deref() == Some(&dep.import);
-                        let imported = r.hint.is_none() && used.contains(r.target.as_str());
-                        ((direct || imported) && !r.member)
-                            .then(|| crate_root_symbol(owner, home, &r.target))
-                            .flatten()
-                    }
-                    Ecosystem::Npm => r.module.as_deref().and_then(|m| {
-                        let sub = m.strip_prefix(npm_module)?;
-                        let file = if sub.is_empty() {
-                            entry.as_deref()
-                        } else {
-                            let sub = sub.strip_prefix('/')?;
-                            let found = modules.entry(m).or_insert_with(|| {
-                                // `@/ui/button` reads like a package named `ui`.
-                                let own = user.files().any(|f| is_module(f, m));
-                                (!own).then(|| subpath_file(owner, to_rel, provided, sub))?
-                            });
-                            found.as_deref()
-                        }?;
-                        if r.typed {
-                            let ty = owner.exposed(file, r.hint.as_deref()?)?;
-                            return owner.member(ty, &r.target, r.kind);
-                        }
-                        owner.exposed(file, &r.target)
-                    }),
-                    _ => r.module.as_deref().and_then(|m| {
-                        let file = modules.entry(m).or_insert_with(|| {
-                            if m.starts_with('/')
-                                || m.is_empty()
-                                || user.files().any(|f| is_module(f, m))
-                            {
-                                return None;
-                            }
-                            let dirs = [home.to_owned(), join(home, "src")];
-                            let dirs = dirs.map(|d| join(&d, m));
-                            single(
-                                owner
-                                    .files()
-                                    .filter(|f| dirs.iter().any(|d| is_module(f, d))),
-                            )
-                            .map(str::to_owned)
-                        });
-                        owner.exposed(file.as_deref()?, &r.target)
-                    }),
-                };
-                let (Some(target), crate::extract::RefSource::Local(i)) = (target, &r.source)
-                else {
+        {
+            let js = JsTypes {
+                user,
+                owner,
+                npm_module,
+                entry: entry.as_deref(),
+                to_rel,
+                provided,
+            };
+            for (path, state) in &user.files {
+                if !state.lang.shares_symbols_with(family) || !within(path, scope) {
                     continue;
-                };
-                let from = &user.graph()[state.nodes[*i]];
-                found.push((
-                    self.id(repo, from),
-                    self.id(to, &owner.graph()[target]),
-                    if r.typed {
-                        format!("{path} calls it on a type from {}", dep.name)
-                    } else {
-                        format!("{path} imports it from {}", dep.name)
-                    },
-                ));
+                }
+                // Rust calls lose the crate they were imported from: `use` names it.
+                let used: HashSet<&str> = state
+                    .refs
+                    .iter()
+                    .filter(|r| {
+                        r.kind == EdgeKind::Imports && r.hint.as_deref() == Some(&dep.import)
+                    })
+                    .map(|r| r.target.as_str())
+                    .collect();
+                for r in &state.refs {
+                    let target = match provided.ecosystem {
+                        Ecosystem::Cargo => {
+                            let direct = r.hint.as_deref() == Some(&dep.import);
+                            let imported = r.hint.is_none() && used.contains(r.target.as_str());
+                            ((direct || imported) && !r.member)
+                                .then(|| crate_root_symbol(owner, home, &r.target))
+                                .flatten()
+                        }
+                        Ecosystem::Npm => {
+                            let located = if r.typed {
+                                js.typed_member(path, r)
+                            } else if !r.member && r.module.is_none() {
+                                js.self_member(path, r)
+                            } else {
+                                r.module
+                                    .as_deref()
+                                    .and_then(|m| {
+                                        let sub = m.strip_prefix(npm_module)?;
+                                        let file = if sub.is_empty() {
+                                            entry.as_deref()
+                                        } else {
+                                            let sub = sub.strip_prefix('/')?;
+                                            let found = modules.entry(m).or_insert_with(|| {
+                                                // `@/ui/button` reads like a package named `ui`.
+                                                let own = user.files().any(|f| is_module(f, m));
+                                                (!own).then(|| {
+                                                    subpath_file(owner, to_rel, provided, sub)
+                                                })?
+                                            });
+                                            found.as_deref()
+                                        }?;
+                                        owner.exposed(file, &r.target)
+                                    })
+                                    .map(|node| Located {
+                                        side: Side::Owner,
+                                        node,
+                                    })
+                            };
+                            located.filter(|l| l.side == Side::Owner).map(|l| l.node)
+                        }
+                        _ => r.module.as_deref().and_then(|m| {
+                            let file = modules.entry(m).or_insert_with(|| {
+                                if m.starts_with('/')
+                                    || m.is_empty()
+                                    || user.files().any(|f| is_module(f, m))
+                                {
+                                    return None;
+                                }
+                                let dirs = [home.to_owned(), join(home, "src")];
+                                let dirs = dirs.map(|d| join(&d, m));
+                                single(
+                                    owner
+                                        .files()
+                                        .filter(|f| dirs.iter().any(|d| is_module(f, d))),
+                                )
+                                .map(str::to_owned)
+                            });
+                            owner.exposed(file.as_deref()?, &r.target)
+                        }),
+                    };
+                    let (Some(target), crate::extract::RefSource::Local(i)) = (target, &r.source)
+                    else {
+                        continue;
+                    };
+                    let from = &user.graph()[state.nodes[*i]];
+                    found.push((
+                        self.id(repo, from),
+                        self.id(to, &owner.graph()[target]),
+                        if r.typed {
+                            format!("{path} calls it on a type from {}", dep.name)
+                        } else {
+                            format!("{path} imports it from {}", dep.name)
+                        },
+                    ));
+                }
             }
         }
         for (from, target, proof) in found {
@@ -1056,6 +1083,187 @@ fn subpath_file(g: &CodeGraph, to_rel: &str, provided: &Manifest, sub: &str) -> 
         })
     });
     exact.chain(sources).find(|f| g.has_file(f))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Side {
+    User,
+    Owner,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Located {
+    side: Side,
+    node: NodeIndex,
+}
+
+/// Resolves types, fields and members across a dependency and its user:
+/// names local to each graph stay there, modules of the package cross over.
+struct JsTypes<'a> {
+    user: &'a CodeGraph,
+    owner: &'a CodeGraph,
+    npm_module: &'a str,
+    entry: Option<&'a str>,
+    to_rel: &'a str,
+    provided: &'a Manifest,
+}
+
+impl<'a> JsTypes<'a> {
+    fn graph(&self, side: Side) -> &'a CodeGraph {
+        match side {
+            Side::User => self.user,
+            Side::Owner => self.owner,
+        }
+    }
+
+    fn dep_file(&self, module: &str) -> Option<String> {
+        let sub = module.strip_prefix(self.npm_module)?;
+        if sub.is_empty() {
+            return self.entry.map(str::to_owned);
+        }
+        let sub = sub.strip_prefix('/')?;
+        subpath_file(self.owner, self.to_rel, self.provided, sub)
+    }
+
+    fn resolve_name(
+        &self,
+        side: Side,
+        path: &str,
+        name: &str,
+        module: Option<&str>,
+    ) -> Option<Located> {
+        let graph = self.graph(side);
+        if let Some(module) = module {
+            if let Some(node) = graph.resolve_type_name(path, name, Some(module)) {
+                return Some(Located { side, node });
+            }
+            if side == Side::User {
+                let file = self.dep_file(module)?;
+                let node = self.owner.exposed(&file, name)?;
+                return Some(Located {
+                    side: Side::Owner,
+                    node,
+                });
+            }
+            None
+        } else {
+            let node = graph.resolve_type_name(path, name, None)?;
+            Some(Located { side, node })
+        }
+    }
+
+    fn resolve_ft(&self, side: Side, path: &str, ft: &FieldType) -> Option<Located> {
+        self.resolve_name(side, path, &ft.name, ft.module.as_deref())
+    }
+
+    fn resolve_alias(&self, mut loc: Located) -> Option<Located> {
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(loc) {
+                return None;
+            }
+            let graph = self.graph(loc.side);
+            if graph.graph()[loc.node].kind != NodeKind::Type {
+                return Some(loc);
+            }
+            let (path, ft) = graph.alias_of(loc.node)?;
+            loc = self.resolve_ft(loc.side, path, ft)?;
+        }
+    }
+
+    fn find_field(
+        &self,
+        loc: Located,
+        field: &str,
+        seen: &mut HashSet<Located>,
+    ) -> Option<(Located, String, FieldType)> {
+        let loc = self.resolve_alias(loc)?;
+        if !seen.insert(loc) {
+            return None;
+        }
+        let graph = self.graph(loc.side);
+        if let Some((path, fields)) = graph.fields_of(loc.node) {
+            if let Some(ft) = fields.get(field) {
+                return Some((loc, path.to_owned(), ft.clone()));
+            }
+        }
+        for (path, target, module) in graph.heritage_of(loc.node) {
+            let ft = FieldType {
+                name: target,
+                module,
+            };
+            let Some(base) = self.resolve_ft(loc.side, &path, &ft) else {
+                continue;
+            };
+            if let Some(found) = self.find_field(base, field, seen) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn find_member(
+        &self,
+        loc: Located,
+        name: &str,
+        kind: EdgeKind,
+        seen: &mut HashSet<Located>,
+    ) -> Option<Located> {
+        let loc = self.resolve_alias(loc)?;
+        if !seen.insert(loc) {
+            return None;
+        }
+        let graph = self.graph(loc.side);
+        if let Some(node) = graph.direct_member(loc.node, name, kind) {
+            return Some(Located {
+                side: loc.side,
+                node,
+            });
+        }
+        for (path, target, module) in graph.heritage_of(loc.node) {
+            let ft = FieldType {
+                name: target,
+                module,
+            };
+            let Some(base) = self.resolve_ft(loc.side, &path, &ft) else {
+                continue;
+            };
+            if let Some(found) = self.find_member(base, name, kind, seen) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// A call on a receiver of a known type, following fields and inherited members.
+    fn typed_member(&self, rel: &str, r: &RawRef) -> Option<Located> {
+        let hint = r.hint.as_deref()?;
+        let loc = self.resolve_name(Side::User, rel, hint, r.module.as_deref())?;
+        let mut cur = self.resolve_alias(loc)?;
+        for field in &r.via {
+            let mut seen = HashSet::new();
+            let (at, path, ft) = self.find_field(cur, field, &mut seen)?;
+            let next = self.resolve_ft(at.side, &path, &ft)?;
+            cur = self.resolve_alias(next)?;
+        }
+        let mut seen = HashSet::new();
+        self.find_member(cur, &r.target, r.kind, &mut seen)
+    }
+
+    /// `this.method()` in a local class, which may inherit from the package.
+    fn self_member(&self, rel: &str, r: &RawRef) -> Option<Located> {
+        let hint = r.hint.as_deref()?;
+        if r.module.is_some() {
+            return None;
+        }
+        let loc = self.resolve_name(Side::User, rel, hint, None)?;
+        let kind = self.user.graph()[loc.node].kind;
+        if !kind.is_type_scope() && kind != NodeKind::Type {
+            return None;
+        }
+        let mut seen = HashSet::new();
+        self.find_member(loc, &r.target, r.kind, &mut seen)
+    }
 }
 
 const JS_SOURCES: [&str; 5] = ["ts", "tsx", "js", "jsx", "mjs"];

@@ -1,6 +1,6 @@
 //! Per-file symbol and reference extraction over tree-sitter syntax trees.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,17 @@ pub struct RawRef {
     /// `hint` is the inferred type of the receiver, trusted as-is (Rust, and
     /// class fields in JavaScript, where `module` is what the type comes from).
     pub typed: bool,
+    /// Field names followed from the type named by `hint` before looking up
+    /// `target`, for member chains such as `this.pt.volumes.open()`.
+    pub via: Vec<String>,
+}
+
+/// A type name written in a JS/TS file, rewritten through that file's imports
+/// like a typed reference so resolution can find it from another file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldType {
+    pub name: String,
+    pub module: Option<String>,
 }
 
 /// Everything extracted from one file. `nodes[0]` is the file node and
@@ -55,6 +66,10 @@ pub struct FileFacts {
     pub contains: Vec<(usize, usize)>,
     pub refs: Vec<RawRef>,
     pub exports: Vec<Export>,
+    /// JS/TS class name -> field name -> declared type.
+    pub fields: BTreeMap<String, BTreeMap<String, FieldType>>,
+    /// JS/TS type alias name -> the type it stands for, rewritten through imports.
+    pub aliases: BTreeMap<String, FieldType>,
     /// Disk state the file was read at, when known.
     pub stamp: Option<Stamp>,
 }
@@ -65,6 +80,7 @@ pub(crate) struct Target {
     pub(crate) hint: Option<String>,
     pub(crate) member: bool,
     pub(crate) typed: bool,
+    pub(crate) via: Vec<String>,
 }
 
 impl Target {
@@ -77,6 +93,7 @@ impl Target {
             module: None,
             member: self.member,
             typed: self.typed,
+            via: self.via,
         }
     }
 }
@@ -102,6 +119,7 @@ enum Item {
 
 pub(crate) struct Scope {
     pub(crate) node: usize,
+    lang: Lang,
     prefix: String,
     /// Enclosing type name, substituted for `self`/`this` receivers.
     pub(crate) owner: Option<String>,
@@ -110,7 +128,7 @@ pub(crate) struct Scope {
     pub(crate) local: bool,
     pub(crate) parent: Option<usize>,
     /// Rust local variable types, filled as parameters and `let`s are visited.
-    types: HashMap<String, String>,
+    types: Rc<HashMap<String, String>>,
     /// Fields of Rust structs and JavaScript classes: type name -> field -> type name.
     fields: Rc<HashMap<String, HashMap<String, String>>>,
 }
@@ -184,6 +202,8 @@ pub(crate) fn extract_with(
         contains: Vec::new(),
         refs: Vec::new(),
         exports: Vec::new(),
+        fields: BTreeMap::new(),
+        aliases: BTreeMap::new(),
         stamp: None,
     };
     let mut bindings = Bindings::default();
@@ -193,14 +213,20 @@ pub(crate) fn extract_with(
         Lang::PYTHON => HashMap::new(),
         _ => js_fields(&tree, src),
     });
+    let module_types = if is_js(lang) {
+        js_module_types(&tree, src)
+    } else {
+        HashMap::new()
+    };
     let mut scopes = vec![Scope {
         node: 0,
+        lang,
         prefix: String::new(),
         owner: None,
         in_type: false,
         local: false,
         parent: None,
-        types: HashMap::new(),
+        types: Rc::new(module_types),
         fields,
     }];
     // Single cursor walk in preorder, no recursion (minified JS nests deeply).
@@ -268,14 +294,20 @@ pub(crate) fn extract_with(
                 };
                 let local = parent.local || matches!(kind, NodeKind::Function | NodeKind::Method);
                 let fields = Rc::clone(&parent.fields);
+                let types = if is_js(lang) {
+                    Rc::clone(&parent.types)
+                } else {
+                    Rc::new(HashMap::new())
+                };
                 scopes.push(Scope {
                     node: idx,
+                    lang,
                     prefix: qualified,
                     owner,
                     in_type: kind.is_type_scope(),
                     local,
                     parent: Some(s),
-                    types: HashMap::new(),
+                    types,
                     fields,
                 });
                 inner = scopes.len() - 1;
@@ -297,14 +329,20 @@ pub(crate) fn extract_with(
                     facts.refs.push(t.into_ref(source, EdgeKind::Implements));
                 }
                 let fields = Rc::clone(&parent.fields);
+                let types = if is_js(lang) {
+                    Rc::clone(&parent.types)
+                } else {
+                    Rc::new(HashMap::new())
+                };
                 scopes.push(Scope {
                     node: local.unwrap_or(parent.node),
+                    lang,
                     prefix: join(&parent.prefix, sep, &ty),
                     owner: Some(ty),
                     in_type: true,
                     local: parent.local,
                     parent: Some(s),
-                    types: HashMap::new(),
+                    types,
                     fields,
                 });
                 inner = scopes.len() - 1;
@@ -314,8 +352,8 @@ pub(crate) fn extract_with(
                 .refs
                 .push(t.into_ref(RefSource::Local(scopes[s].node), EdgeKind::Calls)),
             Some(Item::Bind { name, ty }) => {
-                if scopes[s].local {
-                    scopes[s].types.insert(name, ty);
+                if scopes[s].local || is_js(lang) {
+                    Rc::make_mut(&mut scopes[s].types).insert(name, ty);
                 }
             }
             Some(Item::Imports(found)) => {
@@ -350,6 +388,11 @@ pub(crate) fn extract_with(
                 imports::link_exports(&bindings, &mut facts.exports);
                 facts.exports.sort();
                 facts.exports.dedup();
+                if is_js(lang) {
+                    facts.fields = bindings.normalized_types(&facts.nodes, &scopes[0].fields);
+                    let raw = js_aliases(&tree, src);
+                    facts.aliases = bindings.normalized_aliases(&facts.nodes, &raw);
+                }
                 return Some(facts);
             }
             frames.pop();
@@ -473,12 +516,16 @@ pub(crate) fn target_of(f: Ts, src: &str, scope: &Scope) -> Option<Target> {
         .then(|| recv.and_then(|r| expr_type(r, src, scope)))
         .flatten();
     let typed = inferred.is_some();
-    let hint = inferred.or_else(|| recv.and_then(|r| receiver(r, src, scope)));
+    let (hint, via) = match inferred {
+        Some(path) => (Some(path.base), path.fields),
+        None => (recv.and_then(|r| receiver(r, src, scope)), Vec::new()),
+    };
     Some(Target {
         name: text(name, src).to_owned(),
         hint,
         member,
         typed,
+        via,
     })
 }
 
@@ -487,29 +534,64 @@ fn heritage_of(f: Ts, src: &str, scope: &Scope) -> Option<Target> {
     target_of(f, src, scope).map(|t| Target {
         member: false,
         typed: false,
+        via: Vec::new(),
         ..t
     })
 }
 
-/// Type of a value expression: a field of a known type or, in Rust, a typed local.
-fn expr_type(n: Ts, src: &str, scope: &Scope) -> Option<String> {
+/// A type whose fields are read one after another.
+struct TypePath {
+    base: String,
+    fields: Vec<String>,
+}
+
+impl TypePath {
+    fn plain(base: String) -> Self {
+        Self {
+            base,
+            fields: Vec::new(),
+        }
+    }
+}
+
+fn is_js(lang: Lang) -> bool {
+    lang == Lang::JAVASCRIPT || lang == Lang::TYPESCRIPT || lang == Lang::TSX
+}
+
+/// Type of a value expression: a field of a known type or a typed local.
+/// Field names left after the base type are followed across files at resolution.
+fn expr_type(n: Ts, src: &str, scope: &Scope) -> Option<TypePath> {
     match n.kind() {
-        "self" | "Self" | "this" => scope.owner.clone(),
-        "identifier" => scope.types.get(text(n, src)).cloned(),
+        "self" | "Self" | "this" => scope.owner.clone().map(TypePath::plain),
+        "identifier" => scope.types.get(text(n, src)).cloned().map(TypePath::plain),
         "member_expression" => {
-            let owner = expr_type(field(n, "object")?, src, scope)?;
+            let mut path = expr_type(field(n, "object")?, src, scope)?;
             let name = text(field(n, "property")?, src);
-            scope.fields.get(&owner)?.get(name).cloned()
+            if path.fields.is_empty() {
+                if let Some(ty) = scope.fields.get(&path.base).and_then(|f| f.get(name)) {
+                    return Some(TypePath::plain(ty.clone()));
+                }
+                if !is_js(scope.lang) {
+                    return None;
+                }
+            }
+            path.fields.push(short(name)?);
+            Some(path)
         }
         "field_expression" => {
-            let base = expr_type(field(n, "value")?, src, scope)?;
-            let owner = if base == "Self" {
+            let path = expr_type(field(n, "value")?, src, scope)?;
+            let owner = if path.base == "Self" {
                 scope.owner.as_deref()?
             } else {
-                base.as_str()
+                path.base.as_str()
             };
             let name = text(field(n, "field")?, src);
-            scope.fields.get(owner)?.get(name).cloned()
+            scope
+                .fields
+                .get(owner)?
+                .get(name)
+                .cloned()
+                .map(TypePath::plain)
         }
         "generic_function" => field(n, "function").and_then(|f| expr_type(f, src, scope)),
         _ => None,
@@ -776,6 +858,8 @@ fn js_type(n: Ts, src: &str) -> Option<String> {
     match n.kind() {
         "type_identifier" => short(text(n, src)),
         "generic_type" => js_type(field(n, "name")?, src),
+        "parenthesized_type" => js_type(named_children(n).first().copied()?, src),
+        "nested_type_identifier" => js_type(field(n, "name")?, src),
         "type_annotation" | "union_type" => {
             let mut types = named_children(n)
                 .into_iter()
@@ -784,6 +868,110 @@ fn js_type(n: Ts, src: &str) -> Option<String> {
             types.next().is_none().then(|| js_type(one, src))?
         }
         _ => None,
+    }
+}
+
+/// The class an expression instantiates with `new Class()`, when it is a plain name.
+fn js_new_type(value: Ts, src: &str) -> Option<String> {
+    if value.kind() != "new_expression" {
+        return None;
+    }
+    let ctor = field(value, "constructor")?;
+    (ctor.kind() == "identifier")
+        .then(|| short(text(ctor, src)))
+        .flatten()
+}
+
+/// Declared type of a JavaScript variable declarator, from its annotation or
+/// the one class it constructs.
+fn js_var_type(n: Ts, src: &str) -> Option<String> {
+    field(n, "type")
+        .and_then(|t| js_type(t, src))
+        .or_else(|| field(n, "value").and_then(|v| js_new_type(v, src)))
+}
+
+fn js_param_name(n: Ts, src: &str) -> Option<String> {
+    let pattern = field(n, "pattern")?;
+    match pattern.kind() {
+        "identifier" => short(text(pattern, src)),
+        "assignment_pattern" => {
+            let left = field(pattern, "left")?;
+            (left.kind() == "identifier").then(|| short(text(left, src)))?
+        }
+        _ => None,
+    }
+}
+
+/// Types of variables declared directly at the top level of a JavaScript file.
+fn js_module_types(tree: &tree_sitter::Tree, src: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut cursor = tree.walk();
+    loop {
+        let n = cursor.node();
+        if n.kind() == "variable_declarator" && is_module_declaration(n) {
+            if let Some(name) = field(n, "name").filter(|name| name.kind() == "identifier") {
+                if let Some(ty) = js_var_type(n, src) {
+                    if name.byte_range().len() <= MAX_NAME_BYTES {
+                        out.insert(text(name, src).to_owned(), ty);
+                    }
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return out;
+            }
+        }
+    }
+}
+
+fn is_module_declaration(n: Ts) -> bool {
+    let mut current = n.parent();
+    while let Some(p) = current {
+        match p.kind() {
+            "program" => return true,
+            "lexical_declaration" | "variable_declaration" | "export_statement" => {
+                current = p.parent();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Raw target names of `type Alias = Target` declarations.
+fn js_aliases(tree: &tree_sitter::Tree, src: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut cursor = tree.walk();
+    loop {
+        let n = cursor.node();
+        if n.kind() == "type_alias_declaration" {
+            if let (Some(name), Some(value)) = (field(n, "name"), field(n, "value")) {
+                let name = text(name, src);
+                if name.len() <= MAX_NAME_BYTES {
+                    if let Some(ty) = js_type(value, src) {
+                        out.insert(name.to_owned(), ty);
+                    }
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return out;
+            }
+        }
     }
 }
 
@@ -835,30 +1023,68 @@ fn js(
         "interface_declaration" => NodeKind::Interface,
         "enum_declaration" => NodeKind::Enum,
         "type_alias_declaration" => NodeKind::Type,
-        "variable_declarator" | "public_field_definition" | "field_definition" => {
+        "variable_declarator" => {
+            let name = field(n, "name")?;
+            if name.kind() != "identifier" {
+                return None;
+            }
+            let value = field(n, "value");
+            if value.is_some_and(|v| {
+                matches!(
+                    v.kind(),
+                    "arrow_function" | "function_expression" | "generator_function"
+                )
+            }) {
+                return Some(Item::Def {
+                    kind: NodeKind::Function,
+                    name: text(name, src).to_owned(),
+                    body_start: value.and_then(|v| field(v, "body")).map(|b| b.start_byte()),
+                    heritage: Vec::new(),
+                });
+            }
+            if is_top_level_const(frames, src) {
+                return value.and_then(|v| constant(n, text(name, src), Some(v)));
+            }
+            return js_var_type(n, src).map(|ty| Item::Bind {
+                name: text(name, src).to_owned(),
+                ty,
+            });
+        }
+        "public_field_definition" | "field_definition" => {
             let value = field(n, "value")?;
             let name = field(n, "name").or_else(|| field(n, "property"))?;
             let named = matches!(
                 name.kind(),
                 "identifier" | "property_identifier" | "private_property_identifier"
             );
-            if !named {
+            if !named
+                || !matches!(
+                    value.kind(),
+                    "arrow_function" | "function_expression" | "generator_function"
+                )
+            {
                 return None;
-            }
-            if !matches!(
-                value.kind(),
-                "arrow_function" | "function_expression" | "generator_function"
-            ) {
-                let top = n.kind() == "variable_declarator" && is_top_level_const(frames, src);
-                return top
-                    .then(|| constant(n, text(name, src), Some(value)))
-                    .flatten();
             }
             return Some(Item::Def {
                 kind: NodeKind::Function,
                 name: text(name, src).to_owned(),
                 body_start: field(value, "body").map(|b| b.start_byte()),
                 heritage: Vec::new(),
+            });
+        }
+        "required_parameter" | "optional_parameter" => {
+            let name = js_param_name(n, src)?;
+            let ty = field(n, "type")
+                .and_then(|t| js_type(t, src))
+                .or_else(|| field(n, "value").and_then(|v| js_new_type(v, src)))?;
+            return Some(Item::Bind { name, ty });
+        }
+        "assignment_pattern" => {
+            let left = field(n, "left").filter(|l| l.kind() == "identifier")?;
+            let ty = js_new_type(field(n, "right")?, src)?;
+            return Some(Item::Bind {
+                name: text(left, src).to_owned(),
+                ty,
             });
         }
         "call_expression" => {
@@ -1177,6 +1403,85 @@ export default class { run() { this.go(); } }
     }
 
     #[test]
+    fn typescript_binding_alias_and_field_types() {
+        let src = r#"import { Platinum } from "./sdk";
+import { Client as Api } from "@demo/api";
+type Client = Platinum;
+type Other = Api;
+export class Store {
+  private pt: Client;
+  private api?: Other | null;
+  load(client: Api) {
+    const local = new Client();
+    const direct = new Platinum();
+    local.open();
+    direct.open();
+    this.pt.open();
+    client.fetch();
+    this.api?.fetch();
+    local.close();
+  }
+}
+"#;
+        let f = run("src/store.ts", src);
+        assert_eq!(
+            f.aliases.get("Client"),
+            Some(&FieldType {
+                name: "Platinum".into(),
+                module: Some("/src/sdk".into()),
+            })
+        );
+        assert_eq!(
+            f.aliases.get("Other"),
+            Some(&FieldType {
+                name: "Client".into(),
+                module: Some("demo/api".into()),
+            })
+        );
+        let fields = f.fields.get("Store").unwrap();
+        assert_eq!(
+            fields.get("pt"),
+            Some(&FieldType {
+                name: "Client".into(),
+                module: None,
+            })
+        );
+        assert_eq!(
+            fields.get("api"),
+            Some(&FieldType {
+                name: "Other".into(),
+                module: None,
+            })
+        );
+        let calls: Vec<(&str, Option<&str>, Option<&str>, bool)> = f
+            .refs
+            .iter()
+            .filter(|r| r.kind == EdgeKind::Calls)
+            .map(|r| {
+                (
+                    r.target.as_str(),
+                    r.hint.as_deref(),
+                    r.module.as_deref(),
+                    r.typed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("Client", None, None, false),
+                ("Platinum", Some("sdk"), Some("/src/sdk"), false),
+                ("open", Some("Client"), None, true),
+                ("open", Some("Platinum"), Some("/src/sdk"), true),
+                ("open", Some("Client"), None, true),
+                ("fetch", Some("Client"), Some("demo/api"), true),
+                ("fetch", Some("Other"), None, true),
+                ("close", Some("Client"), None, true),
+            ]
+        );
+    }
+
+    #[test]
     fn javascript_extraction() {
         let src = r#"import y from "./y.js";
 class A extends B { constructor() { super(); this.f(); } f() { g(); } }
@@ -1467,6 +1772,14 @@ export function Page({ onClose, items }) {
                 "import { N as b } from './m';\nfunction a() { b(); }",
             ),
             (
+                "a.ts",
+                "import { T } from './m';\nclass C { a(v: T) { v.N.b(); } }",
+            ),
+            (
+                "a.ts",
+                "import { T } from './m';\ntype N = T;\nclass C { a(v: N) { v.b(); } }",
+            ),
+            (
                 "a.go",
                 "package p\nimport x \"example.com/N\"\nfunc a() { x.B() }\n",
             ),
@@ -1483,10 +1796,33 @@ export function Page({ onClose, items }) {
                 [target, r.hint.as_ref(), r.module.as_ref()]
                     .into_iter()
                     .flatten()
+                    .chain(r.via.iter())
                     .map(String::len)
             });
+            let types = f
+                .fields
+                .iter()
+                .flat_map(|(class, members)| {
+                    std::iter::once(class.len()).chain(members.iter().flat_map(|(field, ft)| {
+                        [
+                            field.len(),
+                            ft.name.len(),
+                            ft.module.as_ref().map_or(0, String::len),
+                        ]
+                    }))
+                })
+                .chain(f.aliases.iter().flat_map(|(name, ft)| {
+                    [
+                        name.len(),
+                        ft.name.len(),
+                        ft.module.as_ref().map_or(0, String::len),
+                    ]
+                }));
             assert!(
-                nodes.chain(refs).all(|len| len <= MAX_PATH_BYTES),
+                nodes
+                    .chain(refs)
+                    .chain(types)
+                    .all(|len| len <= MAX_PATH_BYTES),
                 "{path}: {src}"
             );
             assert!(f.nodes[1..].iter().any(|x| x.name == "a"), "{path}: {src}");
