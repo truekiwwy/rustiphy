@@ -499,7 +499,10 @@ mod tests {
             .lines()
             .find(|l| l.contains("|fn|") && l.contains("c\\nd.rs"))
             .unwrap_or_else(|| panic!("{verbose}"));
-        assert!(newline_row.contains("|c\\nd.rs:1-1|pub fn g()"), "{newline_row}");
+        assert!(
+            newline_row.contains("|c\\nd.rs:1-1|pub fn g()"),
+            "{newline_row}"
+        );
         assert!(!verbose.contains("\nd.rs"), "{verbose}");
 
         let compact = render_compact(&g, &nodes, &header, &Summaries::default());

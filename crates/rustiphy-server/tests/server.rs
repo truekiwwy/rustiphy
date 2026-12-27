@@ -756,7 +756,10 @@ async fn a_failed_index_keeps_the_previous_commit_in_service() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(state["commit"], before, "{state}");
-    assert!(state["detail"].as_str().is_some_and(|d| !d.is_empty()), "{state}");
+    assert!(
+        state["detail"].as_str().is_some_and(|d| !d.is_empty()),
+        "{state}"
+    );
 
     // The files are back at the served commit, and so is the answer.
     let source = std::fs::read_to_string(clone.join("src/lib.rs")).unwrap();
@@ -772,7 +775,10 @@ async fn a_failed_index_keeps_the_previous_commit_in_service() {
     std::fs::remove_dir(ws_dir.join(FILE_NAME)).unwrap();
     t.act(&op, "acme", "sync", &sync).await;
     t.synced(&key, 3).await;
-    assert_ne!(t.status(&key).await["workspaces"][0]["repos"][0]["sync"]["commit"], before);
+    assert_ne!(
+        t.status(&key).await["workspaces"][0]["repos"][0]["sync"]["commit"],
+        before
+    );
     let (refused, found) = t
         .tool(&key, "get_symbol_source", json!({"symbol": "apply_fee"}))
         .await;

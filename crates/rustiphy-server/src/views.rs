@@ -141,8 +141,7 @@ impl Views {
             .iter()
             // The files can be missing: a restored backup holds the accounts only.
             .filter(|(id, r)| {
-                (r.sync.commit.is_some() || syncing == Some(id.as_str()))
-                    && dir.join(id).is_dir()
+                (r.sync.commit.is_some() || syncing == Some(id.as_str())) && dir.join(id).is_dir()
             })
             .map(|(id, _)| id.clone())
             .collect();
