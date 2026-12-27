@@ -233,6 +233,26 @@ pub fn remove(home: &Path, dry_run: bool) -> Vec<Outcome> {
     out
 }
 
+/// What each agent has today: `Removed` reads as "set by rustiphy". Changes nothing.
+pub fn inspect() -> Result<Vec<Outcome>> {
+    Ok(remove(&home()?, true))
+}
+
+/// Whether the next launch registers rustiphy by itself.
+pub fn auto_state() -> Result<String> {
+    let done = fs::read_to_string(under(&home()?, MARKER)).unwrap_or_default();
+    Ok(match done.trim() {
+        _ if opted_out() => "off, RUSTIPHY_NO_AUTO_SETUP=1".to_owned(),
+        DISCONNECTED => "off since `rustiphy disconnect`".to_owned(),
+        VERSION => "done for this version".to_owned(),
+        _ => "runs at the next launch, RUSTIPHY_NO_AUTO_SETUP=1 prevents it".to_owned(),
+    })
+}
+
+fn opted_out() -> bool {
+    std::env::var_os("RUSTIPHY_NO_AUTO_SETUP").is_some_and(|v| v == "1")
+}
+
 /// `rustiphy setup`.
 pub fn run() -> Result<()> {
     let home = home()?;
@@ -276,7 +296,7 @@ fn report(outcomes: &[Outcome], tag: &str, dry_run: bool) -> Result<()> {
 /// First launch of a new version: configures agents and names every file it touched, on stderr
 /// since stdout may be an MCP stdio channel. Disabled with `RUSTIPHY_NO_AUTO_SETUP=1`.
 pub fn auto() {
-    if std::env::var_os("RUSTIPHY_NO_AUTO_SETUP").is_some_and(|v| v == "1") {
+    if opted_out() {
         return;
     }
     let Ok(home) = home() else { return };

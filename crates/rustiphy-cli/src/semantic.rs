@@ -81,7 +81,7 @@ pub async fn build(path: &Path, semantic: bool, llm: &LlmArgs) -> Result<()> {
                 ms(started)
             );
             if !report.changed.is_empty() {
-                print_engines(&g);
+                println!("[build] files: {}", engines(&g));
             }
             g
         }
@@ -104,7 +104,7 @@ pub async fn build(path: &Path, semantic: bool, llm: &LlmArgs) -> Result<()> {
                 g.graph().edge_count(),
                 ms(started)
             );
-            print_engines(&g);
+            println!("[build] files: {}", engines(&g));
             g
         }
     };
@@ -114,8 +114,8 @@ pub async fn build(path: &Path, semantic: bool, llm: &LlmArgs) -> Result<()> {
     Ok(())
 }
 
-/// `[build] files: 40 tree-sitter, 2 heuristic | skipped: 1 binary`
-fn print_engines(g: &CodeGraph) {
+/// `40 tree-sitter, 2 heuristic | skipped: 1 binary`
+pub fn engines(g: &CodeGraph) -> String {
     let mut line: Vec<String> = Vec::new();
     for (engine, n) in g.engines() {
         line.push(format!("{n} {}", engine.as_str()));
@@ -128,11 +128,11 @@ fn print_engines(g: &CodeGraph) {
         .iter()
         .map(|(r, n)| format!("{n} {}", r.as_str()))
         .collect();
-    let mut out = format!("[build] files: {}", line.join(", "));
+    let mut out = line.join(", ");
     if !skipped.is_empty() {
         out.push_str(&format!(" | skipped: {}", skipped.join(", ")));
     }
-    println!("{out}");
+    out
 }
 
 /// Summarizes an existing index without rebuilding it.

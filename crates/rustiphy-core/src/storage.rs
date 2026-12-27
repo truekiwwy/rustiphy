@@ -105,6 +105,12 @@ impl GraphStore {
         }
     }
 
+    /// Opens an existing index without creating, repairing or locking anything.
+    pub fn open_read_only(db_path: &Path) -> Result<Self, CoreError> {
+        refuse_links(db_path)?;
+        Self::open_reader(db_path)
+    }
+
     fn open_reader(db_path: &Path) -> Result<Self, CoreError> {
         let db = builder().open_read_only(db_path)?;
         let txn = db.begin_read()?;
