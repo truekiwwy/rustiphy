@@ -196,7 +196,6 @@ fn federate(ws: &Workspace) -> (CodeGraph, Summaries) {
 #[derive(Clone)]
 pub struct RustiphyMcp {
     view: Arc<RwLock<View>>,
-    #[allow(dead_code, reason = "read by the tool_handler macro")]
     tool_router: ToolRouter<Self>,
 }
 
@@ -337,17 +336,38 @@ fn fail(text: String) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::error(vec![ContentBlock::text(text)]))
 }
 
+/// Removes what every session pays for and no agent uses: `$schema` names the
+/// default dialect of MCP, and the parameters are already checked on arrival.
+fn slim(schema: &mut serde_json::Map<String, Value>) {
+    schema.remove("$schema");
+    let properties = schema.get_mut("properties").and_then(Value::as_object_mut);
+    for property in properties.into_iter().flat_map(|p| p.values_mut()) {
+        if let Some(property) = property.as_object_mut() {
+            property.remove("format");
+            property.remove("minimum");
+        }
+    }
+}
+
 #[tool_router]
 impl RustiphyMcp {
     pub fn new(view: Arc<RwLock<View>>) -> Self {
         Self {
             view,
-            tool_router: Self::tool_router(),
+            tool_router: Self::router(),
         }
     }
 
     pub fn tools() -> Vec<Tool> {
-        Self::tool_router().list_all()
+        Self::router().list_all()
+    }
+
+    fn router() -> ToolRouter<Self> {
+        let mut router = Self::tool_router();
+        for route in router.map.values_mut() {
+            slim(Arc::make_mut(&mut route.attr.input_schema));
+        }
+        router
     }
 
     fn read(&self) -> RwLockReadGuard<'_, View> {
@@ -658,7 +678,7 @@ impl RustiphyMcp {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for RustiphyMcp {
     fn get_info(&self) -> ServerConfig {
         let mut instructions =
