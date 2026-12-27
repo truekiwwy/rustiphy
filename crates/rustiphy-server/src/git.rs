@@ -228,6 +228,139 @@ async fn remove(dir: &Path) {
     );
 }
 
+enum RunEnd {
+    Done(std::io::Result<std::process::ExitStatus>),
+    Outgrown,
+    Timeout,
+}
+
+type PipeTask = tokio::task::JoinHandle<Vec<u8>>;
+const PIPE_GRACE: Duration = Duration::from_millis(500);
+
+struct Running {
+    child: tokio::process::Child,
+    stdout: Option<PipeTask>,
+    stderr: Option<PipeTask>,
+}
+
+fn read_pipe<R: tokio::io::AsyncRead + Unpin + Send + 'static>(mut pipe: R) -> PipeTask {
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf).await;
+        buf
+    })
+}
+
+async fn finish_pipe(task: Option<PipeTask>) -> Vec<u8> {
+    match task {
+        Some(task) => task.await.unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+impl Running {
+    fn spawn(
+        config: &Config,
+        dir: &Path,
+        args: &[&str],
+        credential: Option<(String, String)>,
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(dir)
+            .env_clear()
+            .envs(
+                INHERITED
+                    .iter()
+                    .filter_map(|n| Some((n, std::env::var_os(n)?))),
+            )
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .env(
+                "GIT_ALLOW_PROTOCOL",
+                if config.allow_local_remotes {
+                    "https:file"
+                } else {
+                    "https"
+                },
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for setting in SAFE_CONFIG {
+            cmd.args(["-c", setting]);
+        }
+        // Through the environment: arguments show in the process list.
+        if let Some((key, value)) = credential {
+            cmd.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", key)
+                .env("GIT_CONFIG_VALUE_0", value);
+        }
+        cmd.args(args);
+        let mut child = cmd.spawn().map_err(|e| format!("cannot run git: {e}"))?;
+        let stdout = child.stdout.take().map(read_pipe);
+        let stderr = child.stderr.take().map(read_pipe);
+        Ok(Self {
+            child,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// Kills git and waits for it to be gone. Its pipes get a short grace only:
+    /// `git-remote-https` outlives git and holds them while its server is silent.
+    async fn stop(&mut self) {
+        let _ = self.child.kill().await;
+        for mut task in [self.stdout.take(), self.stderr.take()]
+            .into_iter()
+            .flatten()
+        {
+            if tokio::time::timeout(PIPE_GRACE, &mut task).await.is_err() {
+                task.abort();
+            }
+        }
+    }
+
+    async fn output(
+        mut self,
+        limit: Duration,
+        dir: &Path,
+        name: &str,
+    ) -> Result<std::process::Output, String> {
+        let outcome = {
+            let wait = self.child.wait();
+            tokio::pin!(wait);
+            tokio::select! {
+                res = &mut wait => Some(res),
+                _ = tokio::time::sleep(limit) => None,
+            }
+        };
+        let status = match outcome {
+            Some(Ok(status)) => status,
+            Some(Err(e)) => {
+                self.stop().await;
+                unlock(dir);
+                return Err(format!("cannot run git: {e}"));
+            }
+            None => {
+                self.stop().await;
+                unlock(dir);
+                return Err(format!("git {name} timed out after {} s", limit.as_secs()));
+            }
+        };
+        let stdout = finish_pipe(self.stdout.take()).await;
+        let stderr = finish_pipe(self.stderr.take()).await;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+}
+
 /// Runs git while the folder stays under the size limit; false once it does not.
 async fn bounded(
     config: &Config,
@@ -235,19 +368,65 @@ async fn bounded(
     args: &[&str],
     credential: Option<(String, String)>,
 ) -> Result<bool, String> {
-    let outgrown = async {
-        loop {
-            tokio::time::sleep(SIZE_CHECK).await;
-            if !fits(config, dir).await {
-                return;
+    let mut run = Running::spawn(config, dir, args, credential)?;
+    let limit = Duration::from_secs(config.git_timeout_secs);
+    let deadline = tokio::time::sleep(limit);
+    tokio::pin!(deadline);
+    let mut check = tokio::time::interval_at(tokio::time::Instant::now() + SIZE_CHECK, SIZE_CHECK);
+    let end = loop {
+        let wait = run.child.wait();
+        tokio::pin!(wait);
+        let end = tokio::select! {
+            res = &mut wait => RunEnd::Done(res),
+            _ = check.tick() => {
+                if fits(config, dir).await {
+                    continue;
+                }
+                RunEnd::Outgrown
             }
+            _ = &mut deadline => RunEnd::Timeout,
+        };
+        break end;
+    };
+    let status = match end {
+        RunEnd::Done(Ok(status)) => status,
+        RunEnd::Done(Err(e)) => {
+            run.stop().await;
+            unlock(dir);
+            return Err(format!("cannot run git: {e}"));
+        }
+        RunEnd::Outgrown => {
+            run.stop().await;
+            unlock(dir);
+            return Ok(false);
+        }
+        RunEnd::Timeout => {
+            run.stop().await;
+            unlock(dir);
+            return Err(format!(
+                "git {} timed out after {} s",
+                args[0],
+                limit.as_secs()
+            ));
         }
     };
-    tokio::select! {
-        done = git(config, dir, args, credential) => done?,
-        () = outgrown => return Ok(false),
-    };
+    let _ = finish_pipe(run.stdout.take()).await;
+    if !status.success() {
+        let stderr = finish_pipe(run.stderr.take()).await;
+        return Err(git_failed(args[0], &stderr));
+    }
+    let _ = finish_pipe(run.stderr.take()).await;
     Ok(fits(config, dir).await)
+}
+
+fn git_failed(name: &str, stderr: &[u8]) -> String {
+    let why = String::from_utf8_lossy(stderr);
+    let why: String = why
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect();
+    format!("git {name} failed: {}", why.trim())
 }
 
 async fn fits(config: &Config, dir: &Path) -> bool {
@@ -300,53 +479,13 @@ async fn git(
     args: &[&str],
     credential: Option<(String, String)>,
 ) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir)
-        .env_clear()
-        .envs(
-            INHERITED
-                .iter()
-                .filter_map(|n| Some((n, std::env::var_os(n)?))),
-        )
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env(
-            "GIT_ALLOW_PROTOCOL",
-            if config.allow_local_remotes {
-                "https:file"
-            } else {
-                "https"
-            },
-        )
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    for setting in SAFE_CONFIG {
-        cmd.args(["-c", setting]);
-    }
-    // Through the environment: arguments show in the process list.
-    if let Some((key, value)) = credential {
-        cmd.env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", key)
-            .env("GIT_CONFIG_VALUE_0", value);
-    }
-    cmd.args(args);
     let limit = Duration::from_secs(config.git_timeout_secs);
-    let out = tokio::time::timeout(limit, cmd.output())
-        .await
-        .map_err(|_| format!("git {} timed out after {} s", args[0], limit.as_secs()))?
-        .map_err(|e| format!("cannot run git: {e}"))?;
+    let run = Running::spawn(config, dir, args, credential)?;
+    let out = run.output(limit, dir, args[0]).await?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
-    let why = String::from_utf8_lossy(&out.stderr);
-    let why: String = why
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(300)
-        .collect();
-    Err(format!("git {} failed: {}", args[0], why.trim()))
+    Err(git_failed(args[0], &out.stderr))
 }
 
 #[cfg(test)]
@@ -398,5 +537,59 @@ mod tests {
         assert!(credential(&config, "acme", url).is_some());
         assert!(credential(&config, "globex", url).is_none());
         assert!(credential(&config, "acme", "https://gitlab.com/acme/api").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_git_is_reaped_and_leaves_no_lock_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let lock = repo.join(".git/shallow.lock");
+        std::fs::write(&lock, "lock").unwrap();
+        let config = Config {
+            git_timeout_secs: 0,
+            ..Config::default()
+        };
+        let err = git(
+            &config,
+            &repo,
+            &["fetch", "--quiet", "--", "https://127.0.0.1:1/none"],
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(!lock.exists(), "the lock outlived the timed out git");
+    }
+
+    /// Killing git leaves its `git-remote-https` child alive, which holds the
+    /// pipes for as long as the server stays silent.
+    #[tokio::test]
+    async fn a_silent_server_does_not_outlast_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/none", server.local_addr().unwrap());
+        let config = Config {
+            git_timeout_secs: 2,
+            ..Config::default()
+        };
+        git(&config, dir.path(), &["init", "--quiet"], None)
+            .await
+            .unwrap();
+        let fetch = ["fetch", "--quiet", "--", &url];
+        let started = std::time::Instant::now();
+        let run = async {
+            tokio::join!(
+                git(&config, dir.path(), &fetch, None),
+                bounded(&config, dir.path(), &fetch, None),
+            )
+        };
+        let (plain, sized) = tokio::time::timeout(Duration::from_secs(20), run)
+            .await
+            .expect("git was not given up on");
+        assert!(plain.unwrap_err().contains("timed out"));
+        assert!(sized.unwrap_err().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drop(server);
     }
 }
