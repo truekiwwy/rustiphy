@@ -86,10 +86,12 @@ Ask for one symbol, with its callers and callees:
 rustiphy query enqueue --depth 1 --budget 900
 ```
 
-The first launch registers the MCP server with your coding agents and lists each file it creates or changes. Set `RUSTIPHY_NO_AUTO_SETUP=1` to prevent it, run `rustiphy disconnect` to undo it, and see [Agent setup](#agent-setup). If something looks wrong, `rustiphy doctor` checks the command, the agent configs and the index without changing anything (it is newer than release 0.1.5).
+The first launch registers the MCP server with your coding agents and lists each file it creates or changes. Set `RUSTIPHY_NO_AUTO_SETUP=1` to prevent it, run `rustiphy disconnect` to undo it, and see [Agent setup](#agent-setup). If something looks wrong, `rustiphy doctor` checks the command, the agent configs and the index without changing anything.
 
 <details>
 <summary>Other ways to install</summary>
+
+Prebuilt binaries, without a Rust toolchain: [release 0.1.6](https://github.com/truekiwwy/rustiphy/releases/tag/v0.1.6) has Windows and Linux x86_64 archives with SHA-256 files. Extract one and put `rustiphy` on your `PATH`.
 
 From a clone:
 
@@ -107,7 +109,7 @@ cargo install rustiphy
 
 Use 0.1.2 or later. Release 0.1.0 is older: it reads Rust, Python, JavaScript and TypeScript only, and has no `serve`, `workspace` or `languages` command and no `get_symbol_source` tool.
 
-The binary goes to `~/.cargo/bin`.
+With cargo, the binary goes to `~/.cargo/bin`.
 
 </details>
 
