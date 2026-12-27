@@ -215,6 +215,7 @@ fn macro_refs(tree: Ts, src: &str, scope: &Scope) -> Vec<(EdgeKind, Target)> {
                 hint,
                 member: before == "." && owner != "self",
                 typed: false,
+                via: Vec::new(),
             },
         ));
     }

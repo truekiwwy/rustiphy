@@ -1,0 +1,25 @@
+WEBVTT
+
+1
+00:00:00.300 --> 00:00:05.800
+You change a component in one repo. Who renders it in the other one?
+
+2
+00:00:06.200 --> 00:00:13.800
+TimeScreen lives in meda. The SDK is a separate repo that imports it as a package.
+
+3
+00:00:14.200 --> 00:00:19.800
+rustiphy indexes both folders as one graph. Ask it for the callers.
+
+4
+00:00:20.000 --> 00:00:25.800
+Two functions in the SDK, with file and lines. One is in production code, one in tests.
+
+5
+00:00:26.200 --> 00:00:33.800
+Version 0.1.5 finds 191 package links between these repos. Before 0.1.4 it found 2.
+
+6
+00:00:34.200 --> 00:00:41.800
+A call to a URL it cannot prove is reported as not linked. Try it on two of your own repos.

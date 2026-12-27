@@ -22,7 +22,7 @@ Scenario: rename the route `GET /users/{id}` in `api` and its operation in `cont
 
 | Measure | Result |
 | --- | --- |
-| Links found | 22 of 22 expected |
+| Links found | 23 of 23 expected |
 | False links | 0 |
 | Missed links | 0 |
 | Cold build | 92 ms |

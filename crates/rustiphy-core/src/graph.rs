@@ -16,7 +16,7 @@ use petgraph::stable_graph::{EdgeIndex, NodeIndex, StableDiGraph};
 use rayon::prelude::*;
 
 use crate::error::CoreError;
-use crate::extract::{FileFacts, RawRef, RefSource, hash};
+use crate::extract::{FieldType, FileFacts, RawRef, RefSource, hash};
 use crate::grammar::{Bare, ImportStyle};
 use crate::imports::{Export, STAR, is_module, last_segment};
 use crate::jsconfig::JsAliases;
@@ -42,6 +42,134 @@ const NAME_INDEX_MIN: usize = 32;
 const RUST_STD_TYPES: &[&str] = &[
     "Arc", "BTreeMap", "BTreeSet", "Box", "Cell", "Cow", "HashMap", "HashSet", "Mutex", "Option",
     "Path", "PathBuf", "Rc", "RefCell", "Result", "RwLock", "String", "Vec", "VecDeque", "str",
+];
+
+/// JavaScript globals, sorted. A receiver with one of these names is the global
+/// unless the file defines or imports the name.
+const JS_GLOBALS: &[&str] = &[
+    "Array",
+    "ArrayBuffer",
+    "Atomics",
+    "BigInt",
+    "Boolean",
+    "Buffer",
+    "Bun",
+    "Date",
+    "Deno",
+    "Error",
+    "Function",
+    "Headers",
+    "Intl",
+    "JSON",
+    "Map",
+    "Math",
+    "Number",
+    "Object",
+    "Promise",
+    "Proxy",
+    "Reflect",
+    "RegExp",
+    "Request",
+    "Response",
+    "Set",
+    "String",
+    "Symbol",
+    "URL",
+    "WeakMap",
+    "WeakSet",
+    "console",
+    "crypto",
+    "document",
+    "globalThis",
+    "localStorage",
+    "navigator",
+    "performance",
+    "process",
+    "sessionStorage",
+    "window",
+];
+
+/// Methods of the built-in JavaScript objects, sorted. Called on an untyped
+/// receiver they almost never mean a repository symbol that shares the name.
+const JS_STD_METHODS: &[&str] = &[
+    "add",
+    "all",
+    "allSettled",
+    "any",
+    "append",
+    "apply",
+    "at",
+    "bind",
+    "call",
+    "catch",
+    "charAt",
+    "charCodeAt",
+    "clear",
+    "clone",
+    "concat",
+    "delete",
+    "endsWith",
+    "entries",
+    "every",
+    "exec",
+    "fill",
+    "filter",
+    "finally",
+    "find",
+    "findIndex",
+    "findLast",
+    "flat",
+    "flatMap",
+    "forEach",
+    "from",
+    "get",
+    "getAll",
+    "has",
+    "includes",
+    "indexOf",
+    "isArray",
+    "join",
+    "json",
+    "keys",
+    "lastIndexOf",
+    "localeCompare",
+    "map",
+    "match",
+    "matchAll",
+    "now",
+    "padEnd",
+    "padStart",
+    "pop",
+    "push",
+    "reduce",
+    "reduceRight",
+    "repeat",
+    "replace",
+    "replaceAll",
+    "reverse",
+    "set",
+    "shift",
+    "slice",
+    "some",
+    "sort",
+    "splice",
+    "split",
+    "startsWith",
+    "substring",
+    "text",
+    "then",
+    "toFixed",
+    "toISOString",
+    "toJSON",
+    "toLowerCase",
+    "toString",
+    "toUpperCase",
+    "trim",
+    "trimEnd",
+    "trimStart",
+    "unshift",
+    "valueOf",
+    "values",
 ];
 
 /// Rust methods found on most std types, sorted. Called on an untyped receiver
@@ -176,6 +304,10 @@ pub(crate) struct FileState {
     pub(crate) contains: Vec<(usize, usize)>,
     pub(crate) refs: Vec<RawRef>,
     pub(crate) exports: Vec<Export>,
+    /// JS/TS class -> field -> declared type rewritten through imports.
+    pub(crate) fields: BTreeMap<String, BTreeMap<String, FieldType>>,
+    /// JS/TS type alias -> type rewritten through imports.
+    pub(crate) aliases: BTreeMap<String, FieldType>,
     /// Edges resolved from this file's contains pairs and refs.
     pub(crate) produced: BTreeSet<EdgeKey>,
     /// Disk state the facts were extracted from; `None` forces a re-read.
@@ -388,23 +520,86 @@ impl CodeGraph {
         unique(hits.into_iter())
     }
 
-    /// What the class or interface `ty` itself declares as `name`, not what it inherits.
-    pub(crate) fn member(&self, ty: NodeIndex, name: &str, kind: EdgeKind) -> Option<NodeIndex> {
+    /// Follows the declared fields in `via` from `ty`, then finds `name` on
+    /// the final type, through type aliases and inherited members.
+    pub(crate) fn member_path(
+        &self,
+        ty: NodeIndex,
+        via: &[String],
+        name: &str,
+        kind: EdgeKind,
+    ) -> Option<NodeIndex> {
+        let mut name_index = HashMap::new();
+        Resolver {
+            g: self,
+            name_index: &mut name_index,
+        }
+        .member_path(ty, via, name, kind)
+    }
+
+    /// A top-level symbol `name` of the file `path`, directly or re-exported,
+    /// looked up in `module` when the name came through an import.
+    pub(crate) fn resolve_type_name(
+        &self,
+        path: &str,
+        name: &str,
+        module: Option<&str>,
+    ) -> Option<NodeIndex> {
+        let mut name_index = HashMap::new();
+        Resolver {
+            g: self,
+            name_index: &mut name_index,
+        }
+        .resolve_name_in(path, name, module)
+    }
+
+    /// The declared fields of the class or interface `ty`, with its file path.
+    pub(crate) fn fields_of(&self, ty: NodeIndex) -> Option<(&str, &BTreeMap<String, FieldType>)> {
+        let n = &self.graph[ty];
+        let fields = self.files.get(&n.path)?.fields.get(&n.name)?;
+        Some((n.path.as_str(), fields))
+    }
+
+    /// What the type alias `ty` points to, with its file path.
+    pub(crate) fn alias_of(&self, ty: NodeIndex) -> Option<(&str, &FieldType)> {
+        let n = &self.graph[ty];
+        let alias = self.files.get(&n.path)?.aliases.get(&n.name)?;
+        Some((n.path.as_str(), alias))
+    }
+
+    /// Base types named by `ty`'s heritage clauses, as written in its file.
+    pub(crate) fn heritage_of(&self, ty: NodeIndex) -> Vec<(String, String, Option<String>)> {
         let owner = &self.graph[ty];
-        let node = |i: NodeIndex| &self.graph[i];
-        // Overloads are one symbol: the first id stands for it.
-        self.by_name(name)
+        let Some(state) = self.files.get(&owner.path) else {
+            return Vec::new();
+        };
+        let Some(pos) = state.nodes.iter().position(|&i| i == ty) else {
+            return Vec::new();
+        };
+        state
+            .refs
             .iter()
-            .copied()
-            .filter(|_| owner.kind.is_type_scope())
-            .filter(|&i| {
-                let n = node(i);
-                let prefix = n.qualified_name.strip_suffix(name);
-                n.path == owner.path
-                    && kind.accepts(n.kind)
-                    && prefix.and_then(|p| p.strip_suffix('.')) == Some(&owner.qualified_name)
+            .filter(|r| {
+                matches!(r.kind, EdgeKind::Inherits | EdgeKind::Implements)
+                    && r.source == RefSource::Local(pos)
             })
-            .min_by(|&a, &b| node(a).id.cmp(&node(b).id))
+            .map(|r| (owner.path.clone(), r.target.clone(), r.module.clone()))
+            .collect()
+    }
+
+    /// What `ty` itself declares as `name`, without inherited members.
+    pub(crate) fn direct_member(
+        &self,
+        ty: NodeIndex,
+        name: &str,
+        kind: EdgeKind,
+    ) -> Option<NodeIndex> {
+        let mut name_index = HashMap::new();
+        Resolver {
+            g: self,
+            name_index: &mut name_index,
+        }
+        .direct_member(ty, name, kind)
     }
 
     /// Smallest symbol of `rel` around a line, or its file node.
@@ -643,6 +838,8 @@ impl CodeGraph {
                 contains: f.contains,
                 refs: f.refs,
                 exports: f.exports,
+                fields: f.fields,
+                aliases: f.aliases,
                 produced: BTreeSet::new(),
                 stamp: f.stamp,
             },
@@ -813,6 +1010,33 @@ impl CodeGraph {
             .map(|&e| e.clone())
             .collect();
         affected.extend(changed_exports.iter().map(|e| e.name.clone()));
+        add_fields_diff(
+            old.as_ref().map(|s| &s.fields),
+            new.as_ref().map(|f| &f.fields),
+            &mut affected,
+        );
+        add_aliases_diff(
+            old.as_ref().map(|s| &s.aliases),
+            new.as_ref().map(|f| &f.aliases),
+            &mut affected,
+        );
+        let ref_sig = |r: &RawRef| format!("{r:?}");
+        let old_refs: BTreeSet<String> = old.iter().flat_map(|s| &s.refs).map(ref_sig).collect();
+        let new_refs: BTreeSet<String> = new.iter().flat_map(|f| &f.refs).map(ref_sig).collect();
+        if old_refs != new_refs {
+            for r in old
+                .iter()
+                .flat_map(|s| &s.refs)
+                .chain(new.iter().flat_map(|f| &f.refs))
+            {
+                affected.extend(ref_names(r).map(str::to_owned));
+            }
+            for (_, kind, name, _) in old_sigs.iter().chain(new_sigs.iter()) {
+                if kind.is_type_scope() || *kind == NodeKind::Type {
+                    affected.insert(name.clone());
+                }
+            }
+        }
         // The file's own exports count too: `self.files` no longer holds it.
         let own: Vec<Export> = old_exports
             .union(&new_exports)
@@ -914,6 +1138,8 @@ impl CodeGraph {
                         contains: f.contains,
                         refs: f.refs,
                         exports: f.exports,
+                        fields: f.fields,
+                        aliases: f.aliases,
                         produced,
                         stamp: f.stamp,
                     },
@@ -993,6 +1219,54 @@ fn ref_names(r: &RawRef) -> impl Iterator<Item = &str> {
     [Some(r.target.as_str()), r.hint.as_deref(), module, named]
         .into_iter()
         .flatten()
+        .chain(r.via.iter().map(String::as_str))
+}
+
+fn add_fields_diff(
+    old: Option<&BTreeMap<String, BTreeMap<String, FieldType>>>,
+    new: Option<&BTreeMap<String, BTreeMap<String, FieldType>>>,
+    affected: &mut BTreeSet<String>,
+) {
+    let mut classes: BTreeSet<&str> = BTreeSet::new();
+    for map in [old, new].into_iter().flatten() {
+        classes.extend(map.keys().map(String::as_str));
+    }
+    for class in classes {
+        let before = old.and_then(|m| m.get(class));
+        let after = new.and_then(|m| m.get(class));
+        if before == after {
+            continue;
+        }
+        affected.insert(class.to_owned());
+        for map in [before, after].into_iter().flatten() {
+            for (field, ty) in map {
+                affected.insert(field.clone());
+                affected.insert(ty.name.clone());
+            }
+        }
+    }
+}
+
+fn add_aliases_diff(
+    old: Option<&BTreeMap<String, FieldType>>,
+    new: Option<&BTreeMap<String, FieldType>>,
+    affected: &mut BTreeSet<String>,
+) {
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    for map in [old, new].into_iter().flatten() {
+        names.extend(map.keys().map(String::as_str));
+    }
+    for name in names {
+        let before = old.and_then(|m| m.get(name));
+        let after = new.and_then(|m| m.get(name));
+        if before == after {
+            continue;
+        }
+        affected.insert(name.to_owned());
+        for ft in [before, after].into_iter().flatten() {
+            affected.insert(ft.name.clone());
+        }
+    }
 }
 
 fn free_flags(f: &FileFacts) -> Vec<bool> {
@@ -1143,11 +1417,203 @@ impl<'g> Resolver<'g, '_> {
                 ),
             };
             // A constant naming itself is its own definition.
-            if let Some(from) = from.filter(|&f| f != to || r.kind != EdgeKind::Uses) {
+            // `logout() { return portal.logout(); }` delegates to another object.
+            let delegates = is_js(ctx.lang)
+                && r.member
+                && !r.typed
+                && !r.hint.as_deref().is_some_and(|h| ctx.known.contains(h));
+            let recursive = r.kind != EdgeKind::Uses && !delegates;
+            if let Some(from) = from.filter(|&f| f != to || recursive) {
                 out.insert((from, to, r.kind));
             }
         }
         out
+    }
+
+    fn member_path(
+        &self,
+        ty: NodeIndex,
+        via: &[String],
+        name: &str,
+        kind: EdgeKind,
+    ) -> Option<NodeIndex> {
+        let mut seen = HashSet::new();
+        let mut cur = self.resolve_alias(ty)?;
+        for field in via {
+            let (path, ft) = self.field_type(cur, field, &mut seen)?;
+            cur = self.resolve_type_in(path, ft)?;
+            cur = self.resolve_alias(cur)?;
+        }
+        self.member_in(cur, name, kind, &mut seen)
+    }
+
+    /// Whether a field of the chain has a declared type the graph does not hold,
+    /// rather than no declared type.
+    fn leaves_graph(&self, ty: NodeIndex, via: &[String]) -> bool {
+        let mut cur = ty;
+        for field in via {
+            let Some((path, ft)) = self.field_type(cur, field, &mut HashSet::new()) else {
+                return false;
+            };
+            let next = self.resolve_type_in(path, ft);
+            match next.and_then(|ty| self.resolve_alias(ty)) {
+                Some(ty) => cur = ty,
+                None => return true,
+            }
+        }
+        false
+    }
+
+    fn resolve_alias(&self, ty: NodeIndex) -> Option<NodeIndex> {
+        let mut seen = HashSet::new();
+        let mut cur = ty;
+        loop {
+            let node: &'g Node = &self.g.graph[cur];
+            if node.kind != NodeKind::Type {
+                return Some(cur);
+            }
+            if !seen.insert(cur) {
+                return None;
+            }
+            let state: &'g FileState = self.g.files.get(&node.path)?;
+            // `type Headers = { get(): string }` names no other type: it holds its members.
+            let Some(ft) = state.aliases.get(&node.name) else {
+                return Some(cur);
+            };
+            cur = self.resolve_type_in(&node.path, ft)?;
+        }
+    }
+
+    fn resolve_type_in(&self, path: &'g str, ft: &'g FieldType) -> Option<NodeIndex> {
+        self.resolve_name_in(path, &ft.name, ft.module.as_deref())
+    }
+
+    fn resolve_name_in(&self, path: &str, name: &str, module: Option<&str>) -> Option<NodeIndex> {
+        let state: &'g FileState = self.g.files.get(path)?;
+        let file = *state.nodes.first()?;
+        let (mut seen, mut hits) = (HashSet::new(), BTreeSet::new());
+        match module {
+            Some(module) => {
+                for f in self.module_files(module, state.lang) {
+                    self.exposed_by(f, name, EdgeKind::Imports, 0, &mut seen, &mut hits);
+                }
+            }
+            None => self.exposed_by(file, name, EdgeKind::Imports, 0, &mut seen, &mut hits),
+        }
+        unique(hits.into_iter())
+    }
+
+    fn field_type(
+        &self,
+        ty: NodeIndex,
+        field: &str,
+        seen: &mut HashSet<NodeIndex>,
+    ) -> Option<(&'g str, &'g FieldType)> {
+        let ty = self.resolve_alias(ty)?;
+        if !seen.insert(ty) {
+            return None;
+        }
+        let out = self.field_type_inner(ty, field, seen);
+        seen.remove(&ty);
+        out
+    }
+
+    fn field_type_inner(
+        &self,
+        ty: NodeIndex,
+        field: &str,
+        seen: &mut HashSet<NodeIndex>,
+    ) -> Option<(&'g str, &'g FieldType)> {
+        let owner: &'g Node = &self.g.graph[ty];
+        let state: &'g FileState = self.g.files.get(&owner.path)?;
+        if let Some(ft) = state.fields.get(&owner.name).and_then(|m| m.get(field)) {
+            return Some((&owner.path, ft));
+        }
+        for base in self.heritage_types(ty) {
+            if let Some(found) = self.field_type(base, field, seen) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn heritage_types(&self, ty: NodeIndex) -> Vec<NodeIndex> {
+        let owner: &'g Node = &self.g.graph[ty];
+        let Some(state): Option<&'g FileState> = self.g.files.get(&owner.path) else {
+            return Vec::new();
+        };
+        let Some(pos) = state.nodes.iter().position(|&i| i == ty) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for r in &state.refs {
+            if !matches!(r.kind, EdgeKind::Inherits | EdgeKind::Implements)
+                || r.source != RefSource::Local(pos)
+            {
+                continue;
+            }
+            if let Some(base) = self.resolve_name_in(&owner.path, &r.target, r.module.as_deref()) {
+                out.push(base);
+            }
+        }
+        out
+    }
+
+    fn member_in(
+        &self,
+        ty: NodeIndex,
+        name: &str,
+        kind: EdgeKind,
+        seen: &mut HashSet<NodeIndex>,
+    ) -> Option<NodeIndex> {
+        let ty = self.resolve_alias(ty)?;
+        if !seen.insert(ty) {
+            return None;
+        }
+        let out = self.member_inner(ty, name, kind, seen);
+        seen.remove(&ty);
+        out
+    }
+
+    fn member_inner(
+        &self,
+        ty: NodeIndex,
+        name: &str,
+        kind: EdgeKind,
+        seen: &mut HashSet<NodeIndex>,
+    ) -> Option<NodeIndex> {
+        if let Some(found) = self.direct_member(ty, name, kind) {
+            return Some(found);
+        }
+        for base in self.heritage_types(ty) {
+            if let Some(found) = self.member_in(base, name, kind, seen) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn direct_member(&self, ty: NodeIndex, name: &str, kind: EdgeKind) -> Option<NodeIndex> {
+        let g = self.g;
+        let owner = &g.graph[ty];
+        // A function stands for the object it returns, see `ReturnType` in `extract`.
+        if !is_type_like(owner.kind) && owner.kind != NodeKind::Function {
+            return None;
+        }
+        let node = |i: NodeIndex| &g.graph[i];
+        g.by_name(name)
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let n = node(i);
+                let prefix = n.qualified_name.strip_suffix(name);
+                n.path == owner.path
+                    && kind.accepts(n.kind)
+                    && prefix
+                        .and_then(|p| p.strip_suffix('.'))
+                        .is_some_and(|p| p == owner.qualified_name)
+            })
+            .min_by(|&a, &b| node(a).id.cmp(&node(b).id))
     }
 
     fn resolve_ref(&mut self, r: &'g RawRef, ctx: &FileCtx) -> Option<NodeIndex> {
@@ -1160,6 +1626,24 @@ impl<'g> Resolver<'g, '_> {
         if let Some(module) = r.module.as_deref().filter(|_| !ctx.core) {
             return self.placed(r, module, ctx);
         }
+        // `this.method()` in JavaScript: the receiver is the enclosing class,
+        // which may inherit the method from a base class.
+        if !r.typed && is_js(ctx.lang) && !r.member && r.module.is_none() {
+            if let Some(hint) = r.hint.as_deref() {
+                let named = ctx
+                    .local
+                    .get(hint)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&i| is_type_like(g.graph[i].kind));
+                if let Some(ty) = unique(named) {
+                    if let Some(own) = g.member_path(ty, &r.via, &r.target, r.kind) {
+                        return Some(own);
+                    }
+                }
+            }
+        }
         let js_typed = r.typed && ctx.lang != Lang::RUST;
         if js_typed {
             let name = r.hint.as_deref()?;
@@ -1167,12 +1651,21 @@ impl<'g> Resolver<'g, '_> {
                 Some(module) => ctx.types.get(&(name, module.as_str())).copied(),
                 None => {
                     let named = ctx.local.get(name).into_iter().flatten().copied();
-                    unique(named.filter(|&i| g.graph[i].kind.is_type_scope()))
+                    unique(named.filter(|&i| is_type_like(g.graph[i].kind)))
                 }
             };
             // A type from outside the repository: its methods are not here either.
-            if let Some(own) = g.member(ty?, &r.target, r.kind) {
+            let ty = ty?;
+            if let Some(own) = g.member_path(ty, &r.via, &r.target, r.kind) {
                 return Some(own);
+            }
+            // Guessing the method of a type from outside the repository would link it
+            // to an unrelated class, and so would guessing one built-in objects have.
+            let builtin = JS_STD_METHODS.binary_search(&r.target.as_str()).is_ok();
+            if g.graph()[ty].kind == NodeKind::Type
+                || !r.via.is_empty() && (builtin || self.leaves_graph(ty, &r.via))
+            {
+                return None;
             }
         } else if let Some(module) = &r.module {
             let mut files = self.module_files(module, ctx.lang);
@@ -1360,13 +1853,13 @@ impl<'g> Resolver<'g, '_> {
     fn exposed_by(
         &self,
         file: NodeIndex,
-        target: &'g str,
+        target: &str,
         kind: EdgeKind,
         hops: usize,
-        seen: &mut HashSet<(NodeIndex, &'g str)>,
+        seen: &mut HashSet<(NodeIndex, String)>,
         hits: &mut BTreeSet<NodeIndex>,
     ) {
-        if hops > MAX_REEXPORT_HOPS || !seen.insert((file, target)) {
+        if hops > MAX_REEXPORT_HOPS || !seen.insert((file, target.to_owned())) {
             return;
         }
         let g = self.g;
@@ -1512,6 +2005,13 @@ impl<'g> Resolver<'g, '_> {
         if (guessed || std_type) && RUST_STD_METHODS.binary_search(&target).is_ok() {
             return None;
         }
+        let unknown = member && trusted.is_none() && is_js(ctx.lang);
+        if unknown && hint.is_some_and(|h| JS_GLOBALS.binary_search(&h).is_ok()) {
+            return None;
+        }
+        // `request.headers.get()` is not the `get` of a project class, `jar.get()` may be
+        // the one of `CookieJar`.
+        let builtin = hint.filter(|_| unknown && JS_STD_METHODS.binary_search(&target).is_ok());
         // `f()` never names a method in Rust either.
         let bare = !member && hint.is_none() && ctx.lang == Lang::RUST;
         let ok = |i: &NodeIndex| {
@@ -1519,6 +2019,7 @@ impl<'g> Resolver<'g, '_> {
             accept(n.kind)
                 && !(guessed && n.kind == NodeKind::Function)
                 && !(bare && n.kind == NodeKind::Method)
+                && builtin.is_none_or(|receiver| named_after(receiver, n))
                 && g.lang_of(*i).shares_symbols_with(ctx.lang)
         };
         let local: Vec<NodeIndex> = ctx
@@ -1616,6 +2117,24 @@ impl<'g> Resolver<'g, '_> {
 fn unique(mut pool: impl Iterator<Item = NodeIndex>) -> Option<NodeIndex> {
     let first = pool.next()?;
     pool.next().is_none().then_some(first)
+}
+
+fn is_type_like(kind: NodeKind) -> bool {
+    kind.is_type_scope() || kind == NodeKind::Type
+}
+
+/// Whether the type owning `member` is named after the last word of `receiver`.
+fn named_after(receiver: &str, member: &Node) -> bool {
+    let start = receiver.rfind(|c: char| c.is_ascii_uppercase());
+    let word = receiver[start.unwrap_or(0)..].to_ascii_lowercase();
+    // `orders.get()` may be the one of `OrderClient`.
+    let word = word.strip_suffix('s').unwrap_or(&word);
+    let owner = member.qualified_name.strip_suffix(&member.name);
+    word.len() > 2 && owner.is_some_and(|o| o.to_ascii_lowercase().contains(word))
+}
+
+fn is_js(lang: Lang) -> bool {
+    matches!(lang, Lang::JAVASCRIPT | Lang::TYPESCRIPT | Lang::TSX)
 }
 
 fn directory(path: &str) -> &str {
@@ -2114,6 +2633,8 @@ mod tests {
     fn std_method_list_is_sorted() {
         assert!(RUST_STD_METHODS.is_sorted());
         assert!(RUST_STD_TYPES.is_sorted());
+        assert!(JS_STD_METHODS.is_sorted());
+        assert!(JS_GLOBALS.is_sorted());
     }
 
     #[test]
@@ -2199,6 +2720,173 @@ mod tests {
                 pair("src/store.ts#Store.get", "src/db.ts#Db.get"),
             ]
         );
+    }
+
+    #[test]
+    fn javascript_aliases_chains_and_inheritance_resolve() {
+        let g = build(&[
+            (
+                "src/sdk.ts",
+                "export class Volumes { open() {} }\n\
+                 export class Platinum { volumes = new Volumes(); ping() {} }\n\
+                 export type Alias = Platinum;",
+            ),
+            (
+                "src/app.ts",
+                "import { Alias, Platinum } from './sdk';\n\
+                 type Client = Platinum;\n\
+                 type Remote = Alias;\n\
+                 class Base { close() {} }\n\
+                 class Store extends Base {\n\
+                   private client: Client;\n\
+                   run() {\n\
+                     const pt = new Platinum();\n\
+                     const remote: Remote = pt;\n\
+                     pt.ping();\n\
+                     remote.ping();\n\
+                     this.client.volumes.open();\n\
+                     this.close();\n\
+                   }\n\
+                 }",
+            ),
+        ]);
+        assert_eq!(
+            edges(&g, EdgeKind::Calls),
+            [
+                pair("src/app.ts#Store.run", "src/app.ts#Base.close"),
+                pair("src/app.ts#Store.run", "src/sdk.ts#Platinum"),
+                pair("src/app.ts#Store.run", "src/sdk.ts#Platinum.ping"),
+                pair("src/app.ts#Store.run", "src/sdk.ts#Volumes.open"),
+                pair("src/sdk.ts#Platinum", "src/sdk.ts#Volumes"),
+            ]
+        );
+    }
+
+    #[test]
+    fn typescript_factory_return_types_resolve_to_their_functions() {
+        let g = build(&[
+            (
+                "seam.ts",
+                "export function createSeam() {\n  async function getMe() {}\n  return { getMe };\n}\n\
+                 export type Seam = ReturnType<typeof createSeam>;\n\
+                 export type Headers = { read(name: string): string };\n\
+                 export interface Client { api: { orders: { fetch(): void } } }\n\
+                 export interface Runs { run(): void }\n\
+                 export interface Schema<I extends Runs = Runs> { internals: I }",
+            ),
+            (
+                "runtime.ts",
+                "import type { Seam } from './seam';\nexport interface Runtime { portal: Seam }",
+            ),
+            (
+                "route.ts",
+                "import type { Runtime } from './runtime';\nimport type { Client, Headers, Schema } from './seam';\n\
+                 function fetch(c: Client) { c.api.orders.fetch(); }\n\
+                 async function route(rt: Runtime) { await rt.portal.getMe(); }\n\
+                 function host(h: Headers) { h.read('host'); }\n\
+                 function parse(s: Schema) { s.internals.run(); }",
+            ),
+        ]);
+        assert_eq!(
+            edges(&g, EdgeKind::Calls),
+            [
+                pair("route.ts#fetch", "seam.ts#Client.fetch"),
+                pair("route.ts#host", "seam.ts#Headers.read"),
+                pair("route.ts#parse", "seam.ts#Runs.run"),
+                pair("route.ts#route", "seam.ts#createSeam.getMe"),
+            ]
+        );
+    }
+
+    #[test]
+    fn javascript_builtins_are_not_linked_to_project_namesakes() {
+        let g = build(&[
+            (
+                "cache.ts",
+                "export interface Cache { get(key: string): string; load(): void }\n\
+                 export function all() {}\nexport function parse() {}",
+            ),
+            (
+                "route.ts",
+                "import { all, parse, type Cache } from './cache';\n\
+                 function route(request) {\n  request.headers.get('host');\n  \
+                 new URL('/').searchParams.get('q');\n  Promise.all([]);\n  Date.parse('');\n}\n\
+                 function typed(cache: Cache) { cache.get('k'); }\n\
+                 function guessed(it) { it.load(); }\n\
+                 function named(cache) { cache.get('k'); }\n\
+                 function native(s: string) { s.parse(); [1].parse(); new Map().parse(); }\n\
+                 function cast(x) { (x as Cache).load(); }",
+            ),
+            (
+                "actions.ts",
+                "export function actions(portal) {\n  return { logout() { return portal.logout(); } };\n}\n\
+                 export class Tree { walk(node: Tree) { node.walk(node); } }",
+            ),
+        ]);
+        assert_eq!(
+            edges(&g, EdgeKind::Calls),
+            [
+                pair("actions.ts#Tree.walk", "actions.ts#Tree.walk"),
+                pair("route.ts#cast", "cache.ts#Cache.load"),
+                pair("route.ts#guessed", "cache.ts#Cache.load"),
+                pair("route.ts#named", "cache.ts#Cache.get"),
+                pair("route.ts#typed", "cache.ts#Cache.get"),
+            ]
+        );
+    }
+
+    #[test]
+    fn typescript_interface_fields_and_utility_types_resolve() {
+        let g = build(&[
+            (
+                "src/format.ts",
+                "export interface Clock { label(): string }\n\
+                 export interface Other { label(): string }\n\
+                 export interface Format { clock: Clock; nested: { inner: Other } }",
+            ),
+            (
+                "src/app.ts",
+                "import { Clock, Format } from './format';\n\
+                 function chain(format: Format) { format.clock.label(); }\n\
+                 function picked(clock: Pick<Clock, 'label'>) { clock.label(); }\n\
+                 function readonly(format: Readonly<Format>) { format.clock.label(); }\n\
+                 function nested(format: Format) { format.inner.label(); }",
+            ),
+        ]);
+        assert_eq!(
+            edges(&g, EdgeKind::Calls),
+            [
+                pair("src/app.ts#chain", "src/format.ts#Clock.label"),
+                pair("src/app.ts#picked", "src/format.ts#Clock.label"),
+                pair("src/app.ts#readonly", "src/format.ts#Clock.label"),
+            ]
+        );
+    }
+
+    #[test]
+    fn javascript_unresolved_aliases_and_chains_stay_out() {
+        let g = build(&[
+            ("src/sdk.ts", "export class Platinum { ping() {} }"),
+            (
+                "src/app.ts",
+                "import { Platinum } from './sdk';\n\
+                 type Missing = Unknown;\n\
+                 class Store {\n\
+                   private client: Missing;\n\
+                   run() {\n\
+                     const made = new Missing();\n\
+                     made.ping();\n\
+                     this.client.ping();\n\
+                     this.client.volumes.open();\n\
+                   }\n\
+                 }",
+            ),
+        ]);
+        let calls: Vec<_> = edges(&g, EdgeKind::Calls)
+            .into_iter()
+            .filter(|(from, _)| from.ends_with("#Store.run"))
+            .collect();
+        assert!(calls.is_empty(), "{calls:?}");
     }
 
     #[test]

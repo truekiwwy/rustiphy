@@ -1,0 +1,21 @@
+WEBVTT
+
+1
+00:00:00.300 --> 00:00:05.800
+Your agent searches for a common word. The whole output lands in its context.
+
+2
+00:00:06.200 --> 00:00:15.800
+In the zod repo, rg prints 2,100 lines for safeParse. That is 76,764 tokens.
+
+3
+00:00:16.200 --> 00:00:25.800
+search_code stops at 50 matches and says so. 1,361 tokens, and a partial answer.
+
+4
+00:00:26.200 --> 00:00:34.800
+On the vscode sources it takes 77 ms for a frequent pattern, 810 ms for one that is absent.
+
+5
+00:00:35.200 --> 00:00:44.800
+Need the full list? Use rg. Need a first look that stays small? Use this.

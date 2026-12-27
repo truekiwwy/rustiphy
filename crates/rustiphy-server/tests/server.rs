@@ -672,6 +672,7 @@ async fn repositories_stay_under_the_size_limit() {
         assert_eq!(state["status"], "ok", "{state}");
     }
 
+    let locks = ["index.lock", "shallow.lock", "refs/rustiphy/head.lock"];
     // One that no longer fits keeps the previous files and their index.
     let before = std::fs::read(clone.join("big.bin")).unwrap();
     // Small once compressed: only the checkout passes the limit.
@@ -687,6 +688,12 @@ async fn repositories_stay_under_the_size_limit() {
             state["detail"].as_str().unwrap().contains("4 MB"),
             "{state}"
         );
+        for lock in locks {
+            assert!(
+                !clone.join(".git").join(lock).exists(),
+                "{lock} left behind"
+            );
+        }
         assert_eq!(std::fs::read(clone.join("big.bin")).unwrap(), before);
         assert!(!clone.join("src/late.rs").exists());
         let (_, found) = t

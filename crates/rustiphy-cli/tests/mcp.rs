@@ -180,6 +180,10 @@ fn test_mcp_tools_end_to_end() {
     for t in tools["tools"].as_array().unwrap() {
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
         assert!(!t["description"].as_str().unwrap().is_empty());
+        let schema = t["inputSchema"].to_string();
+        for noise in ["$schema", "\"format\"", "\"minimum\""] {
+            assert!(!schema.contains(noise), "{noise} in {schema}");
+        }
     }
 
     let (err, found) = c.call("search_code", json!({"query": "pub fn check"}));

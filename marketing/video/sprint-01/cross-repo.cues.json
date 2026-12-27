@@ -1,0 +1,8 @@
+[
+  {"from": 0.3, "to": 5.8, "text": "You change a component in one repo. Who renders it in the other one?"},
+  {"from": 6.2, "to": 13.8, "text": "TimeScreen lives in meda. The SDK is a separate repo that imports it as a package."},
+  {"from": 14.2, "to": 19.8, "text": "rustiphy indexes both folders as one graph. Ask it for the callers."},
+  {"from": 20, "to": 25.8, "text": "Two functions in the SDK, with file and lines. One is in production code, one in tests."},
+  {"from": 26.2, "to": 33.8, "text": "Version 0.1.5 finds 191 package links between these repos. Before 0.1.4 it found 2."},
+  {"from": 34.2, "to": 41.8, "text": "A call to a URL it cannot prove is reported as not linked. Try it on two of your own repos."}
+]

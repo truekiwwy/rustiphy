@@ -318,6 +318,7 @@ pub(crate) fn assemble(
                 module: r.module,
                 member: false,
                 typed: false,
+                via: Vec::new(),
             }
         })
         .filter(|r| unique.insert(format!("{r:?}")))
@@ -330,6 +331,8 @@ pub(crate) fn assemble(
         contains,
         refs,
         exports: Vec::new(),
+        fields: std::collections::BTreeMap::new(),
+        aliases: std::collections::BTreeMap::new(),
         stamp: None,
     }
 }

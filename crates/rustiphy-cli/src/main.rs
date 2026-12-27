@@ -1,4 +1,5 @@
 mod bench;
+mod doctor;
 mod index;
 mod languages;
 mod mcp;
@@ -123,6 +124,11 @@ enum Command {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
+    /// Check the command, the agent configs and the index. Changes nothing.
+    Doctor {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Register the MCP server and the rustiphy skill with every AI agent on this machine.
     ///
     /// Also done by the first launch of each version, unless RUSTIPHY_NO_AUTO_SETUP=1.
@@ -186,7 +192,12 @@ fn main() -> Result<()> {
     let serves = matches!(command, Command::Serve { .. });
     // `cargo install` runs no post-install step: the first launch of a version does it.
     // A server has no agent to configure.
-    if !serves && !matches!(command, Command::Setup | Command::Disconnect { .. }) {
+    if !serves
+        && !matches!(
+            command,
+            Command::Setup | Command::Disconnect { .. } | Command::Doctor { .. }
+        )
+    {
         setup::auto();
     }
     let mut runtime = if serves {
@@ -230,6 +241,7 @@ async fn run(command: Command) -> Result<()> {
         Command::Skeleton { file, focus } => skeleton(&file, &focus),
         Command::Bench { path } => bench::run(&path),
         Command::Languages { path } => languages::run(&path),
+        Command::Doctor { path } => doctor::run(&path),
         Command::Setup => setup::run(),
         Command::Disconnect { dry_run } => setup::disconnect(dry_run),
     }

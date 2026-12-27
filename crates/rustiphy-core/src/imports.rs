@@ -1,13 +1,13 @@
 //! Import and re-export statements: what they name, the module they point to,
 //! and the local names they bind.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 use tree_sitter::Node as Ts;
 
-use crate::extract::{RawRef, RefSource, Scope, field, named_children, receiver, text};
+use crate::extract::{FieldType, RawRef, RefSource, Scope, field, named_children, receiver, text};
 use crate::jsconfig::{JsAliases, strip_js_ext};
 use crate::lang::Lang;
 use crate::model::{EdgeKind, MAX_NAME_BYTES, MAX_PATH_BYTES, Node};
@@ -51,6 +51,7 @@ impl Import {
             module: self.module.clone(),
             member: false,
             typed: false,
+            via: Vec::new(),
         }
     }
 
@@ -161,6 +162,78 @@ impl Bindings {
                 None => {}
             }
         }
+    }
+
+    /// Rewrites a type name written in this file through its imports, like
+    /// [`Self::apply`] does for typed references. `None` when the name cannot
+    /// be copied within the size limits.
+    fn normalize_type(
+        &self,
+        defined: &std::collections::HashSet<&str>,
+        name: &str,
+    ) -> Option<FieldType> {
+        if name.len() > MAX_NAME_BYTES {
+            return None;
+        }
+        let imported = self
+            .0
+            .get(name)
+            .and_then(|i| i.as_ref())
+            .filter(|_| !defined.contains(name));
+        Some(match imported {
+            Some(i) if i.target.len() <= MAX_NAME_BYTES => FieldType {
+                name: i.target.clone(),
+                module: i.module.clone(),
+            },
+            _ => FieldType {
+                name: name.to_owned(),
+                module: None,
+            },
+        })
+    }
+
+    /// Resolves the declared field types of every JS/TS class through imports.
+    pub(crate) fn normalized_types(
+        &self,
+        nodes: &[Node],
+        fields: &HashMap<String, HashMap<String, String>>,
+    ) -> BTreeMap<String, BTreeMap<String, FieldType>> {
+        let defined: std::collections::HashSet<&str> =
+            nodes[1..].iter().map(|n| n.name.as_str()).collect();
+        let mut out = BTreeMap::new();
+        for (class, members) in fields {
+            if class.len() > MAX_NAME_BYTES {
+                continue;
+            }
+            let mut normalized = BTreeMap::new();
+            for (field, ty) in members {
+                if field.len() > MAX_NAME_BYTES {
+                    continue;
+                }
+                if let Some(ty) = self.normalize_type(&defined, ty) {
+                    normalized.insert(field.clone(), ty);
+                }
+            }
+            if !normalized.is_empty() {
+                out.insert(class.clone(), normalized);
+            }
+        }
+        out
+    }
+
+    /// Resolves JS/TS type aliases through imports.
+    pub(crate) fn normalized_aliases(
+        &self,
+        nodes: &[Node],
+        aliases: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, FieldType> {
+        let defined: std::collections::HashSet<&str> =
+            nodes[1..].iter().map(|n| n.name.as_str()).collect();
+        aliases
+            .iter()
+            .filter(|(name, _)| name.len() <= MAX_NAME_BYTES)
+            .filter_map(|(name, ty)| Some((name.clone(), self.normalize_type(&defined, ty)?)))
+            .collect()
     }
 }
 

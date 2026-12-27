@@ -1,0 +1,11 @@
+[{"tool":"find_callers","args":{"symbol":"finalizeIssue","depth":1}},
+{"shell":["rg","--color=never","-n","-M","200","\\bfinalizeIssue\\b"]},
+{"tool":"get_file_skeleton","args":{"file":"packages/zod/src/v4/core/parse.ts"}},
+{"read":"packages/zod/src/v4/core/parse.ts"},
+{"tool":"search_code","args":{"query":"safeParse"}},
+{"shell":["rg","--color=never","-n","-M","200","safeParse"]},
+{"tool":"search_code","args":{"query":"zzz_absent_pattern"}},
+{"shell":["rg","--color=never","-n","-M","200","zzz_absent_pattern"]},
+{"tool":"list_files","args":{"glob":"*.ts"}},
+{"shell":["fd","--color=never","-e","ts"]},
+{"tool":"read_slice","args":{"file":"packages/zod/src/v4/core/util.ts","start":1021,"end":1050}}]

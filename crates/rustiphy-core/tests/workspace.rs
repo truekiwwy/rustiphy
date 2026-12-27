@@ -232,7 +232,7 @@ fn ids_never_collide_and_local_indexes_stay_as_they_were() {
 
     let root = dir.path().join("one");
     let store = GraphStore::open_or_create(&GraphStore::default_path(&root)).unwrap();
-    assert_eq!(store.meta("schema_version").unwrap().as_deref(), Some("11"));
+    assert_eq!(store.meta("schema_version").unwrap().as_deref(), Some("12"));
     assert!(store.matches_disk(&root).unwrap().is_some());
     let stored = store.load_graph().unwrap().unwrap();
     assert_eq!(
@@ -626,6 +626,102 @@ fn calls_on_a_class_field_reach_the_sdk_method() {
             "{store}"
         );
     }
+}
+
+const SDK_RICH: &str = "export class Volumes { open() {} }\n\
+export class SdkClient { request() {} close() {} }\n\
+export type Alias = SdkClient;\n\
+export class Holder { volumes = new Volumes(); }\n\
+export class Chain { next: Chain; ping() {} }\n\
+class Base { ping() {} }\n\
+export class Child extends Base {}\n";
+
+#[test]
+fn aliases_fields_and_inherited_members_reach_the_sdk() {
+    let dir = workspace(&[
+        (
+            "sdk/package.json",
+            r#"{"name":"@demo/sdk","main":"dist/index.js"}"#,
+        ),
+        ("sdk/src/index.ts", "export * from './client.js';\n"),
+        ("sdk/src/client.ts", SDK_RICH),
+        (
+            "app/package.json",
+            r#"{"name":"app","dependencies":{"@demo/sdk":"1.0.0"}}"#,
+        ),
+        (
+            "app/src/store.ts",
+            "import { Alias, Chain, Child, Holder, SdkClient } from '@demo/sdk';\n\
+             type Client = SdkClient;\n\
+             export class Store extends SdkClient {\n\
+               private client?: Client;\n\
+               private other: Alias;\n\
+               private holder: Holder;\n\
+               private chain: Chain;\n\
+               private child: Child;\n\
+               load() { return this.client?.request('/a'); }\n\
+               close() { return this.other.close(); }\n\
+               open() { return this.holder.volumes.open(); }\n\
+               walk() { return this.chain.next.next.ping(); }\n\
+               inherited() { return this.request('/b'); }\n\
+               deep() { return this.child.ping(); }\n\
+             }\n",
+        ),
+    ]);
+    let calls: Vec<String> = links(&open(dir.path()))
+        .into_iter()
+        .filter_map(|l| {
+            let (from, to) = l.split_once(" -> sdk:src/client.ts::")?;
+            let from = from.strip_prefix("package_dep app:src/store.ts::")?;
+            to.contains('.').then(|| format!("{from} -> {to}"))
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "Store.close -> SdkClient.close",
+            "Store.deep -> Base.ping",
+            "Store.inherited -> SdkClient.request",
+            "Store.load -> SdkClient.request",
+            "Store.open -> Volumes.open",
+            "Store.walk -> Chain.ping",
+        ]
+    );
+}
+
+#[test]
+fn unresolved_sdk_aliases_and_inherited_members_stay_out() {
+    let dir = workspace(&[
+        (
+            "sdk/package.json",
+            r#"{"name":"@demo/sdk","main":"dist/index.js"}"#,
+        ),
+        (
+            "sdk/src/index.ts",
+            "export class SdkClient { request() {} }\n",
+        ),
+        (
+            "app/package.json",
+            r#"{"name":"app","dependencies":{"@demo/sdk":"1.0.0"}}"#,
+        ),
+        (
+            "app/src/store.ts",
+            "import { SdkClient } from '@demo/sdk';\n\
+             type Missing = Unknown;\n\
+             class Other { close() {} }\n\
+             export class Store extends Other {\n\
+               private client: Missing;\n\
+               load() { return this.client.request('/a'); }\n\
+               inherited() { return this.request('/b'); }\n\
+             }\n",
+        ),
+    ]);
+    let calls: Vec<String> = links(&open(dir.path()))
+        .into_iter()
+        .filter(|l| l.starts_with("package_dep app:src/store.ts::"))
+        .filter(|l| !l.contains(" -> sdk:src/index.ts::SdkClient"))
+        .collect();
+    assert!(calls.is_empty(), "{calls:?}");
 }
 
 #[test]
