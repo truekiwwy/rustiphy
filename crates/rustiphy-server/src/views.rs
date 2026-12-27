@@ -85,7 +85,7 @@ impl Views {
                 let cached = lock(&self.loaded).get(&id).cloned();
                 match cached {
                     Some(loaded) => loaded,
-                    None => self.rebuild(org, ws, false).await?,
+                    None => self.rebuild(org, ws, false, None).await?,
                 }
             }
         };
@@ -112,12 +112,25 @@ impl Views {
     }
 
     /// Brings the indexes and links in line with the files, then publishes the
-    /// result. The caller holds [`Self::exclusive`].
-    pub async fn rebuild_locked(&self, org: &Org, ws: &str, compact: bool) -> Result<(), AppError> {
-        self.rebuild(org, ws, compact).await.map(drop)
+    /// result. `syncing` is a repository whose files are ready but whose commit
+    /// is not recorded yet. The caller holds [`Self::exclusive`].
+    pub async fn rebuild_locked(
+        &self,
+        org: &Org,
+        ws: &str,
+        compact: bool,
+        syncing: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.rebuild(org, ws, compact, syncing).await.map(drop)
     }
 
-    async fn rebuild(&self, org: &Org, ws: &str, compact: bool) -> Result<Arc<Loaded>, AppError> {
+    async fn rebuild(
+        &self,
+        org: &Org,
+        ws: &str,
+        compact: bool,
+        syncing: Option<&str>,
+    ) -> Result<Arc<Loaded>, AppError> {
         let found = org
             .workspaces
             .get(ws)
@@ -127,7 +140,10 @@ impl Views {
             .repos
             .iter()
             // The files can be missing: a restored backup holds the accounts only.
-            .filter(|(id, r)| r.sync.commit.is_some() && dir.join(id).is_dir())
+            .filter(|(id, r)| {
+                (r.sync.commit.is_some() || syncing == Some(id.as_str()))
+                    && dir.join(id).is_dir()
+            })
             .map(|(id, _)| id.clone())
             .collect();
         if repos.is_empty() {

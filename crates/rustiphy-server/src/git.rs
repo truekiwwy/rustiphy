@@ -160,13 +160,26 @@ pub async fn fetch(
 
 /// Puts the files of the last fetched commit in place, or leaves the previous ones.
 pub async fn checkout(config: &Config, dir: &Path) -> Result<(), String> {
-    let head = ["rev-parse", "--quiet", "--verify", "HEAD"];
-    let previous = git(config, dir, &head, None).await.ok();
+    let previous = head(config, dir).await;
     let args = ["checkout", "--quiet", "--force", "--detach", REF];
     let fits = bounded(config, dir, &args, None).await;
     if fits == Ok(true) {
         return Ok(());
     }
+    revert(config, dir, previous).await;
+    fits?;
+    Err(too_big(config))
+}
+
+/// The commit the folder is at, when it has one.
+pub async fn head(config: &Config, dir: &Path) -> Option<String> {
+    let args = ["rev-parse", "--quiet", "--verify", "HEAD"];
+    git(config, dir, &args, None).await.ok()
+}
+
+/// Puts the folder back as it was before a sync that cannot be used: at
+/// `previous` with the new commit forgotten, or deleted when there was none.
+pub async fn revert(config: &Config, dir: &Path, previous: Option<String>) {
     match previous {
         Some(commit) => {
             unlock(dir);
@@ -179,8 +192,6 @@ pub async fn checkout(config: &Config, dir: &Path) -> Result<(), String> {
         }
         None => remove(dir).await,
     }
-    fits?;
-    Err(too_big(config))
 }
 
 fn too_big(config: &Config) -> String {
