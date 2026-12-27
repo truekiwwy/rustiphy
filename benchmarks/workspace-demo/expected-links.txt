@@ -20,3 +20,4 @@ package_dep web:src/api/users.ts -> ui-kit:src/format.ts::formatEmail
 package_dep web:src/api/users.ts::fetchUser -> ui-kit:src/format.ts::formatEmail
 package_dep web:src/profile.ts -> ui-kit:src/badge.ts::Badge
 package_dep web:src/profile.ts::renderProfile -> ui-kit:src/badge.ts::Badge
+package_dep web:src/profile.ts::renderProfile -> ui-kit:src/badge.ts::Badge.render

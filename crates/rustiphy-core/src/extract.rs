@@ -594,6 +594,13 @@ fn expr_type(n: Ts, src: &str, scope: &Scope) -> Option<TypePath> {
                 .map(TypePath::plain)
         }
         "generic_function" => field(n, "function").and_then(|f| expr_type(f, src, scope)),
+        "parenthesized_expression" | "non_null_expression" if is_js(scope.lang) => {
+            expr_type(named_children(n).first().copied()?, src, scope)
+        }
+        "as_expression" => js_type(named_children(n).last().copied()?, src).map(TypePath::plain),
+        "new_expression" => js_new_type(n, src).map(TypePath::plain),
+        "string" | "template_string" if is_js(scope.lang) => Some(TypePath::plain("string".into())),
+        "array" if is_js(scope.lang) => Some(TypePath::plain("Array".into())),
         _ => None,
     }
 }
@@ -781,12 +788,26 @@ fn js_fields(tree: &tree_sitter::Tree, src: &str) -> HashMap<String, HashMap<Str
         }
         if matches!(
             n.kind(),
-            "class_declaration" | "abstract_class_declaration" | "class" | "interface_declaration"
+            "class_declaration"
+                | "abstract_class_declaration"
+                | "class"
+                | "interface_declaration"
+                | "type_alias_declaration"
         ) {
             let name = field(n, "name").map_or("default", |name| text(name, src));
             classes.push((depth, name.to_owned()));
         } else if let Some((_, class)) = classes.last() {
-            if let Some((name, annotated, ty)) = js_field(n, src) {
+            // `orders: { get(): Order }`: the nested members are recorded on the type itself.
+            let nested = (n.kind() == "property_signature")
+                .then(|| field(n, "type")?.named_child(0))
+                .flatten()
+                .is_some_and(|t| t.kind() == "object_type");
+            if nested {
+                if let Some(name) = field(n, "name") {
+                    let fields = declared.entry(class.clone()).or_default();
+                    fields.insert(text(name, src).to_owned(), class.clone());
+                }
+            } else if let Some((name, annotated, ty)) = js_field(n, src) {
                 let name = text(name, src).to_owned();
                 if annotated {
                     declared.entry(class.clone()).or_default().insert(name, ty);
@@ -830,7 +851,12 @@ fn js_field<'t>(n: Ts<'t>, src: &str) -> Option<(Ts<'t>, bool, String)> {
         ),
         // Not those of an object type nested in a field.
         "property_signature" => {
-            n.parent().filter(|p| p.kind() == "interface_body")?;
+            n.parent().filter(|p| {
+                p.kind() == "interface_body"
+                    || p.kind() == "object_type"
+                        && p.parent()
+                            .is_some_and(|a| a.kind() == "type_alias_declaration")
+            })?;
             (field(n, "name")?, None)
         }
         // `constructor(private client: Client)` declares a field.
@@ -861,20 +887,37 @@ fn js_field<'t>(n: Ts<'t>, src: &str) -> Option<(Ts<'t>, bool, String)> {
 /// The one named type of an annotation, `null` and `undefined` aside.
 fn js_type(n: Ts, src: &str) -> Option<String> {
     match n.kind() {
-        "type_identifier" => short(text(n, src)),
+        "type_identifier" => match js_type_parameter(n, src) {
+            // `T extends Base` has the members of `Base`.
+            Some(parameter) => {
+                let bound = field(parameter, "constraint")?;
+                js_type(named_children(bound).first().copied()?, src)
+            }
+            None => short(text(n, src)),
+        },
         "generic_type" => {
             let name = field(n, "name")?;
-            // These keep the members of their first argument.
-            let same_members = matches!(
-                text(name, src),
-                "Pick" | "Omit" | "Partial" | "Required" | "Readonly" | "NonNullable"
-            );
-            if same_members {
+            let argument = || {
                 let arguments = field(n, "type_arguments")?;
-                return js_type(named_children(arguments).first().copied()?, src);
+                named_children(arguments).first().copied()
+            };
+            match text(name, src) {
+                // These keep the members of their first argument.
+                "Pick" | "Omit" | "Partial" | "Required" | "Readonly" | "NonNullable"
+                | "Awaited" => js_type(argument()?, src),
+                // The functions nested in a factory stand for the members of its result.
+                "ReturnType" => {
+                    let query = argument().filter(|a| a.kind() == "type_query")?;
+                    let factory = named_children(query).first().copied()?;
+                    (factory.kind() == "identifier").then(|| short(text(factory, src)))?
+                }
+                _ => js_type(name, src),
             }
-            js_type(name, src)
         }
+        "predefined_type" => {
+            matches!(text(n, src), "string" | "number" | "boolean").then(|| text(n, src).to_owned())
+        }
+        "array_type" | "tuple_type" => Some("Array".to_owned()),
         "parenthesized_type" => js_type(named_children(n).first().copied()?, src),
         "nested_type_identifier" => js_type(field(n, "name")?, src),
         "type_annotation" | "union_type" => {
@@ -886,6 +929,24 @@ fn js_type(n: Ts, src: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Declaration of the generic parameter `n` names, looked up outwards.
+fn js_type_parameter<'t>(n: Ts<'t>, src: &str) -> Option<Ts<'t>> {
+    let mut at = n.parent();
+    while let Some(p) = at {
+        let found = field(p, "type_parameters").and_then(|list| {
+            named_children(list).into_iter().find(|t| {
+                t.kind() == "type_parameter"
+                    && field(*t, "name").is_some_and(|name| text(name, src) == text(n, src))
+            })
+        });
+        if found.is_some() {
+            return found;
+        }
+        at = p.parent();
+    }
+    None
 }
 
 /// The class an expression instantiates with `new Class()`, when it is a plain name.
@@ -1410,7 +1471,7 @@ export default class { run() { this.go(); } }
             refs(&f, EdgeKind::Calls),
             [
                 ("K.m".into(), "helper", None),
-                ("helper".into(), "m", None),
+                ("helper".into(), "m", Some("K")),
                 ("helper".into(), "K", None),
                 ("arrow".into(), "fn", Some("lib")),
                 ("waits".into(), "helper", None),

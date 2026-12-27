@@ -44,6 +44,134 @@ const RUST_STD_TYPES: &[&str] = &[
     "Path", "PathBuf", "Rc", "RefCell", "Result", "RwLock", "String", "Vec", "VecDeque", "str",
 ];
 
+/// JavaScript globals, sorted. A receiver with one of these names is the global
+/// unless the file defines or imports the name.
+const JS_GLOBALS: &[&str] = &[
+    "Array",
+    "ArrayBuffer",
+    "Atomics",
+    "BigInt",
+    "Boolean",
+    "Buffer",
+    "Bun",
+    "Date",
+    "Deno",
+    "Error",
+    "Function",
+    "Headers",
+    "Intl",
+    "JSON",
+    "Map",
+    "Math",
+    "Number",
+    "Object",
+    "Promise",
+    "Proxy",
+    "Reflect",
+    "RegExp",
+    "Request",
+    "Response",
+    "Set",
+    "String",
+    "Symbol",
+    "URL",
+    "WeakMap",
+    "WeakSet",
+    "console",
+    "crypto",
+    "document",
+    "globalThis",
+    "localStorage",
+    "navigator",
+    "performance",
+    "process",
+    "sessionStorage",
+    "window",
+];
+
+/// Methods of the built-in JavaScript objects, sorted. Called on an untyped
+/// receiver they almost never mean a repository symbol that shares the name.
+const JS_STD_METHODS: &[&str] = &[
+    "add",
+    "all",
+    "allSettled",
+    "any",
+    "append",
+    "apply",
+    "at",
+    "bind",
+    "call",
+    "catch",
+    "charAt",
+    "charCodeAt",
+    "clear",
+    "clone",
+    "concat",
+    "delete",
+    "endsWith",
+    "entries",
+    "every",
+    "exec",
+    "fill",
+    "filter",
+    "finally",
+    "find",
+    "findIndex",
+    "findLast",
+    "flat",
+    "flatMap",
+    "forEach",
+    "from",
+    "get",
+    "getAll",
+    "has",
+    "includes",
+    "indexOf",
+    "isArray",
+    "join",
+    "json",
+    "keys",
+    "lastIndexOf",
+    "localeCompare",
+    "map",
+    "match",
+    "matchAll",
+    "now",
+    "padEnd",
+    "padStart",
+    "pop",
+    "push",
+    "reduce",
+    "reduceRight",
+    "repeat",
+    "replace",
+    "replaceAll",
+    "reverse",
+    "set",
+    "shift",
+    "slice",
+    "some",
+    "sort",
+    "splice",
+    "split",
+    "startsWith",
+    "substring",
+    "text",
+    "then",
+    "toFixed",
+    "toISOString",
+    "toJSON",
+    "toLowerCase",
+    "toString",
+    "toUpperCase",
+    "trim",
+    "trimEnd",
+    "trimStart",
+    "unshift",
+    "valueOf",
+    "values",
+];
+
 /// Rust methods found on most std types, sorted. Called on an untyped receiver
 /// they almost never mean a repository symbol that shares the name.
 const RUST_STD_METHODS: &[&str] = &[
@@ -1289,7 +1417,13 @@ impl<'g> Resolver<'g, '_> {
                 ),
             };
             // A constant naming itself is its own definition.
-            if let Some(from) = from.filter(|&f| f != to || r.kind != EdgeKind::Uses) {
+            // `logout() { return portal.logout(); }` delegates to another object.
+            let delegates = is_js(ctx.lang)
+                && r.member
+                && !r.typed
+                && !r.hint.as_deref().is_some_and(|h| ctx.known.contains(h));
+            let recursive = r.kind != EdgeKind::Uses && !delegates;
+            if let Some(from) = from.filter(|&f| f != to || recursive) {
                 out.insert((from, to, r.kind));
             }
         }
@@ -1313,6 +1447,23 @@ impl<'g> Resolver<'g, '_> {
         self.member_in(cur, name, kind, &mut seen)
     }
 
+    /// Whether a field of the chain has a declared type the graph does not hold,
+    /// rather than no declared type.
+    fn leaves_graph(&self, ty: NodeIndex, via: &[String]) -> bool {
+        let mut cur = ty;
+        for field in via {
+            let Some((path, ft)) = self.field_type(cur, field, &mut HashSet::new()) else {
+                return false;
+            };
+            let next = self.resolve_type_in(path, ft);
+            match next.and_then(|ty| self.resolve_alias(ty)) {
+                Some(ty) => cur = ty,
+                None => return true,
+            }
+        }
+        false
+    }
+
     fn resolve_alias(&self, ty: NodeIndex) -> Option<NodeIndex> {
         let mut seen = HashSet::new();
         let mut cur = ty;
@@ -1324,7 +1475,11 @@ impl<'g> Resolver<'g, '_> {
             if !seen.insert(cur) {
                 return None;
             }
-            let ft: &'g FieldType = self.g.files.get(&node.path)?.aliases.get(&node.name)?;
+            let state: &'g FileState = self.g.files.get(&node.path)?;
+            // `type Headers = { get(): string }` names no other type: it holds its members.
+            let Some(ft) = state.aliases.get(&node.name) else {
+                return Some(cur);
+            };
             cur = self.resolve_type_in(&node.path, ft)?;
         }
     }
@@ -1427,10 +1582,6 @@ impl<'g> Resolver<'g, '_> {
         kind: EdgeKind,
         seen: &mut HashSet<NodeIndex>,
     ) -> Option<NodeIndex> {
-        let owner: &'g Node = &self.g.graph[ty];
-        if !owner.kind.is_type_scope() {
-            return None;
-        }
         if let Some(found) = self.direct_member(ty, name, kind) {
             return Some(found);
         }
@@ -1445,7 +1596,8 @@ impl<'g> Resolver<'g, '_> {
     fn direct_member(&self, ty: NodeIndex, name: &str, kind: EdgeKind) -> Option<NodeIndex> {
         let g = self.g;
         let owner = &g.graph[ty];
-        if !owner.kind.is_type_scope() {
+        // A function stands for the object it returns, see `ReturnType` in `extract`.
+        if !is_type_like(owner.kind) && owner.kind != NodeKind::Function {
             return None;
         }
         let node = |i: NodeIndex| &g.graph[i];
@@ -1507,9 +1659,12 @@ impl<'g> Resolver<'g, '_> {
             if let Some(own) = g.member_path(ty, &r.via, &r.target, r.kind) {
                 return Some(own);
             }
-            // An unresolved alias or field chain says nothing about the method:
-            // guessing from imported names would link it to an unrelated class.
-            if g.graph()[ty].kind == NodeKind::Type || !r.via.is_empty() {
+            // Guessing the method of a type from outside the repository would link it
+            // to an unrelated class, and so would guessing one built-in objects have.
+            let builtin = JS_STD_METHODS.binary_search(&r.target.as_str()).is_ok();
+            if g.graph()[ty].kind == NodeKind::Type
+                || !r.via.is_empty() && (builtin || self.leaves_graph(ty, &r.via))
+            {
                 return None;
             }
         } else if let Some(module) = &r.module {
@@ -1850,6 +2005,13 @@ impl<'g> Resolver<'g, '_> {
         if (guessed || std_type) && RUST_STD_METHODS.binary_search(&target).is_ok() {
             return None;
         }
+        let unknown = member && trusted.is_none() && is_js(ctx.lang);
+        if unknown && hint.is_some_and(|h| JS_GLOBALS.binary_search(&h).is_ok()) {
+            return None;
+        }
+        // `request.headers.get()` is not the `get` of a project class, `jar.get()` may be
+        // the one of `CookieJar`.
+        let builtin = hint.filter(|_| unknown && JS_STD_METHODS.binary_search(&target).is_ok());
         // `f()` never names a method in Rust either.
         let bare = !member && hint.is_none() && ctx.lang == Lang::RUST;
         let ok = |i: &NodeIndex| {
@@ -1857,6 +2019,7 @@ impl<'g> Resolver<'g, '_> {
             accept(n.kind)
                 && !(guessed && n.kind == NodeKind::Function)
                 && !(bare && n.kind == NodeKind::Method)
+                && builtin.is_none_or(|receiver| named_after(receiver, n))
                 && g.lang_of(*i).shares_symbols_with(ctx.lang)
         };
         let local: Vec<NodeIndex> = ctx
@@ -1958,6 +2121,16 @@ fn unique(mut pool: impl Iterator<Item = NodeIndex>) -> Option<NodeIndex> {
 
 fn is_type_like(kind: NodeKind) -> bool {
     kind.is_type_scope() || kind == NodeKind::Type
+}
+
+/// Whether the type owning `member` is named after the last word of `receiver`.
+fn named_after(receiver: &str, member: &Node) -> bool {
+    let start = receiver.rfind(|c: char| c.is_ascii_uppercase());
+    let word = receiver[start.unwrap_or(0)..].to_ascii_lowercase();
+    // `orders.get()` may be the one of `OrderClient`.
+    let word = word.strip_suffix('s').unwrap_or(&word);
+    let owner = member.qualified_name.strip_suffix(&member.name);
+    word.len() > 2 && owner.is_some_and(|o| o.to_ascii_lowercase().contains(word))
 }
 
 fn is_js(lang: Lang) -> bool {
@@ -2460,6 +2633,8 @@ mod tests {
     fn std_method_list_is_sorted() {
         assert!(RUST_STD_METHODS.is_sorted());
         assert!(RUST_STD_TYPES.is_sorted());
+        assert!(JS_STD_METHODS.is_sorted());
+        assert!(JS_GLOBALS.is_sorted());
     }
 
     #[test]
@@ -2583,6 +2758,79 @@ mod tests {
                 pair("src/app.ts#Store.run", "src/sdk.ts#Platinum.ping"),
                 pair("src/app.ts#Store.run", "src/sdk.ts#Volumes.open"),
                 pair("src/sdk.ts#Platinum", "src/sdk.ts#Volumes"),
+            ]
+        );
+    }
+
+    #[test]
+    fn typescript_factory_return_types_resolve_to_their_functions() {
+        let g = build(&[
+            (
+                "seam.ts",
+                "export function createSeam() {\n  async function getMe() {}\n  return { getMe };\n}\n\
+                 export type Seam = ReturnType<typeof createSeam>;\n\
+                 export type Headers = { read(name: string): string };\n\
+                 export interface Client { api: { orders: { fetch(): void } } }\n\
+                 export interface Runs { run(): void }\n\
+                 export interface Schema<I extends Runs = Runs> { internals: I }",
+            ),
+            (
+                "runtime.ts",
+                "import type { Seam } from './seam';\nexport interface Runtime { portal: Seam }",
+            ),
+            (
+                "route.ts",
+                "import type { Runtime } from './runtime';\nimport type { Client, Headers, Schema } from './seam';\n\
+                 function fetch(c: Client) { c.api.orders.fetch(); }\n\
+                 async function route(rt: Runtime) { await rt.portal.getMe(); }\n\
+                 function host(h: Headers) { h.read('host'); }\n\
+                 function parse(s: Schema) { s.internals.run(); }",
+            ),
+        ]);
+        assert_eq!(
+            edges(&g, EdgeKind::Calls),
+            [
+                pair("route.ts#fetch", "seam.ts#Client.fetch"),
+                pair("route.ts#host", "seam.ts#Headers.read"),
+                pair("route.ts#parse", "seam.ts#Runs.run"),
+                pair("route.ts#route", "seam.ts#createSeam.getMe"),
+            ]
+        );
+    }
+
+    #[test]
+    fn javascript_builtins_are_not_linked_to_project_namesakes() {
+        let g = build(&[
+            (
+                "cache.ts",
+                "export interface Cache { get(key: string): string; load(): void }\n\
+                 export function all() {}\nexport function parse() {}",
+            ),
+            (
+                "route.ts",
+                "import { all, parse, type Cache } from './cache';\n\
+                 function route(request) {\n  request.headers.get('host');\n  \
+                 new URL('/').searchParams.get('q');\n  Promise.all([]);\n  Date.parse('');\n}\n\
+                 function typed(cache: Cache) { cache.get('k'); }\n\
+                 function guessed(it) { it.load(); }\n\
+                 function named(cache) { cache.get('k'); }\n\
+                 function native(s: string) { s.parse(); [1].parse(); new Map().parse(); }\n\
+                 function cast(x) { (x as Cache).load(); }",
+            ),
+            (
+                "actions.ts",
+                "export function actions(portal) {\n  return { logout() { return portal.logout(); } };\n}\n\
+                 export class Tree { walk(node: Tree) { node.walk(node); } }",
+            ),
+        ]);
+        assert_eq!(
+            edges(&g, EdgeKind::Calls),
+            [
+                pair("actions.ts#Tree.walk", "actions.ts#Tree.walk"),
+                pair("route.ts#cast", "cache.ts#Cache.load"),
+                pair("route.ts#guessed", "cache.ts#Cache.load"),
+                pair("route.ts#named", "cache.ts#Cache.get"),
+                pair("route.ts#typed", "cache.ts#Cache.get"),
             ]
         );
     }
