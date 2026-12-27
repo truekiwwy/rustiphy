@@ -86,7 +86,7 @@ Ask for one symbol, with its callers and callees:
 rustiphy query enqueue --depth 1 --budget 900
 ```
 
-The first launch registers the MCP server with your coding agents and lists each file it creates or changes. Set `RUSTIPHY_NO_AUTO_SETUP=1` to prevent it, run `rustiphy disconnect` to undo it, and see [Agent setup](#agent-setup).
+The first launch registers the MCP server with your coding agents and lists each file it creates or changes. Set `RUSTIPHY_NO_AUTO_SETUP=1` to prevent it, run `rustiphy disconnect` to undo it, and see [Agent setup](#agent-setup). If something looks wrong, `rustiphy doctor` checks the command, the agent configs and the index without changing anything (it is newer than release 0.1.5).
 
 <details>
 <summary>Other ways to install</summary>
@@ -446,6 +446,7 @@ rustiphy enrich [PATH]           # summarize symbols with a local LLM
 rustiphy mcp [PATH]              # MCP server over stdio, with a live file watcher
 rustiphy setup                   # register with your coding agents
 rustiphy disconnect [--dry-run]  # undo it
+rustiphy doctor [PATH]           # read-only check of the command, agent configs and index
 rustiphy watch [PATH]            # keep the index up to date as files change
 rustiphy workspace CMD           # several repositories as one: init, build, status, query
 
