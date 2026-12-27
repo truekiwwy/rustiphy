@@ -25,10 +25,20 @@ struct Mock {
     max_in_flight: AtomicUsize,
     /// Bodies of node summary requests, in arrival order.
     prompts: Mutex<Vec<String>>,
+    /// When set, requests without this bearer key get `401 Unauthorized`.
+    required_key: Option<&'static str>,
 }
 
 impl Mock {
     async fn start(delay: Duration) -> Arc<Self> {
+        Self::bind(delay, None).await
+    }
+
+    async fn start_requiring_key(key: &'static str) -> Arc<Self> {
+        Self::bind(Duration::ZERO, Some(key)).await
+    }
+
+    async fn bind(delay: Duration, required_key: Option<&'static str>) -> Arc<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mock = Arc::new(Self {
             addr: listener.local_addr().unwrap(),
@@ -38,6 +48,7 @@ impl Mock {
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
             prompts: Mutex::new(Vec::new()),
+            required_key,
         });
         let served = mock.clone();
         tokio::spawn(async move {
@@ -88,8 +99,20 @@ impl Mock {
         }
         let head = String::from_utf8_lossy(&buf[..body_start]).into_owned();
         let body = String::from_utf8_lossy(&buf[body_start..body_start + body_len]).into_owned();
-        let reply = if head.starts_with("GET ") {
-            r#"{"object":"list","data":[{"id":"mock-model"}]}"#.to_owned()
+        let authorized = self.required_key.is_none_or(|key| {
+            head.lines()
+                .any(|l| l.eq_ignore_ascii_case(&format!("authorization: bearer {key}")))
+        });
+        let (status, reply) = if !authorized {
+            (
+                "401 Unauthorized",
+                r#"{"error":{"message":"Incorrect API key provided"}}"#.to_owned(),
+            )
+        } else if head.starts_with("GET ") {
+            (
+                "200 OK",
+                r#"{"object":"list","data":[{"id":"mock-model"}]}"#.to_owned(),
+            )
         } else {
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(now, Ordering::SeqCst);
@@ -105,11 +128,14 @@ impl Mock {
             }
             tokio::time::sleep(self.delay).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            serde_json::json!({"choices": [{"message": {"role": "assistant", "content": format!("\"{ANSWER}\"\n")}}]})
-                .to_string()
+            (
+                "200 OK",
+                serde_json::json!({"choices": [{"message": {"role": "assistant", "content": format!("\"{ANSWER}\"\n")}}]})
+                    .to_string(),
+            )
         };
         let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
             reply.len()
         );
         let _ = sock.write_all(response.as_bytes()).await;
@@ -305,4 +331,46 @@ async fn test_enrich_reconciles_before_prompt_and_scopes_model_cache() {
 
     let summaries = cached_summaries(&g, &store).unwrap();
     assert_eq!(summaries.nodes.len(), 4, "summaries of the last model");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_rejected_api_key_is_an_error_not_offline() {
+    let mock = Mock::start_requiring_key("right-key").await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_repo(root, 4);
+    let (mut g, store) = index(root);
+
+    let wrong = LlmConfig {
+        api_key: "wrong-key".to_owned(),
+        ..mock.config(4)
+    };
+    let err = enrich(&mut g, root, &store, &wrong)
+        .await
+        .expect_err("a 401 must not look like an absent server");
+    assert!(err.to_string().contains("401"), "{err}");
+    assert_eq!(mock.nodes(), 0);
+
+    let right = LlmConfig {
+        api_key: "right-key".to_owned(),
+        ..mock.config(4)
+    };
+    let st = enrich(&mut g, root, &store, &right).await.unwrap();
+    assert!(!st.offline);
+    assert_eq!(st.summarized, 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_prompts_run_in_chunks_without_losing_results() {
+    // More nodes than one prompt chunk, so the second chunk is built after the first is written.
+    let mock = Mock::start(Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_repo(root, 300);
+    let (mut g, store) = index(root);
+
+    let st = enrich(&mut g, root, &store, &mock.config(4)).await.unwrap();
+    assert_eq!((st.cached, st.summarized, st.failed), (0, 300, 0));
+    assert_eq!(mock.nodes(), 300);
+    assert_eq!(cached_summaries(&g, &store).unwrap().nodes.len(), 300);
 }
