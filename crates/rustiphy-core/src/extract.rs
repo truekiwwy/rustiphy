@@ -781,7 +781,7 @@ fn js_fields(tree: &tree_sitter::Tree, src: &str) -> HashMap<String, HashMap<Str
         }
         if matches!(
             n.kind(),
-            "class_declaration" | "abstract_class_declaration" | "class"
+            "class_declaration" | "abstract_class_declaration" | "class" | "interface_declaration"
         ) {
             let name = field(n, "name").map_or("default", |name| text(name, src));
             classes.push((depth, name.to_owned()));
@@ -828,6 +828,11 @@ fn js_field<'t>(n: Ts<'t>, src: &str) -> Option<(Ts<'t>, bool, String)> {
             field(n, "name").or_else(|| field(n, "property"))?,
             field(n, "value"),
         ),
+        // Not those of an object type nested in a field.
+        "property_signature" => {
+            n.parent().filter(|p| p.kind() == "interface_body")?;
+            (field(n, "name")?, None)
+        }
         // `constructor(private client: Client)` declares a field.
         "required_parameter" | "optional_parameter" => {
             let mut cursor = n.walk();
@@ -857,7 +862,19 @@ fn js_field<'t>(n: Ts<'t>, src: &str) -> Option<(Ts<'t>, bool, String)> {
 fn js_type(n: Ts, src: &str) -> Option<String> {
     match n.kind() {
         "type_identifier" => short(text(n, src)),
-        "generic_type" => js_type(field(n, "name")?, src),
+        "generic_type" => {
+            let name = field(n, "name")?;
+            // These keep the members of their first argument.
+            let same_members = matches!(
+                text(name, src),
+                "Pick" | "Omit" | "Partial" | "Required" | "Readonly" | "NonNullable"
+            );
+            if same_members {
+                let arguments = field(n, "type_arguments")?;
+                return js_type(named_children(arguments).first().copied()?, src);
+            }
+            js_type(name, src)
+        }
         "parenthesized_type" => js_type(named_children(n).first().copied()?, src),
         "nested_type_identifier" => js_type(field(n, "name")?, src),
         "type_annotation" | "union_type" => {

@@ -2588,6 +2588,34 @@ mod tests {
     }
 
     #[test]
+    fn typescript_interface_fields_and_utility_types_resolve() {
+        let g = build(&[
+            (
+                "src/format.ts",
+                "export interface Clock { label(): string }\n\
+                 export interface Other { label(): string }\n\
+                 export interface Format { clock: Clock; nested: { inner: Other } }",
+            ),
+            (
+                "src/app.ts",
+                "import { Clock, Format } from './format';\n\
+                 function chain(format: Format) { format.clock.label(); }\n\
+                 function picked(clock: Pick<Clock, 'label'>) { clock.label(); }\n\
+                 function readonly(format: Readonly<Format>) { format.clock.label(); }\n\
+                 function nested(format: Format) { format.inner.label(); }",
+            ),
+        ]);
+        assert_eq!(
+            edges(&g, EdgeKind::Calls),
+            [
+                pair("src/app.ts#chain", "src/format.ts#Clock.label"),
+                pair("src/app.ts#picked", "src/format.ts#Clock.label"),
+                pair("src/app.ts#readonly", "src/format.ts#Clock.label"),
+            ]
+        );
+    }
+
+    #[test]
     fn javascript_unresolved_aliases_and_chains_stay_out() {
         let g = build(&[
             ("src/sdk.ts", "export class Platinum { ping() {} }"),
