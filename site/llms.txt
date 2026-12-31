@@ -17,7 +17,7 @@ Official site: https://rustiphy.xyz/. The name is spelled with "ph". rustiphy is
 - Agents set up on first launch: Claude Code, Codex CLI, OpenCode, Gemini CLI, Antigravity, Cursor. `RUSTIPHY_NO_AUTO_SETUP=1` prevents it.
 - Began as a native Rust rewrite of graphify.
 - The website: No trackers. No third party cookies.
-- Prebuilt binaries, version 0.1.6, with SHA-256 files: Windows x86_64 (https://github.com/truekiwwy/rustiphy/releases/download/v0.1.6/rustiphy-v0.1.6-x86_64-pc-windows-msvc.zip) and Linux x86_64 (https://github.com/truekiwwy/rustiphy/releases/download/v0.1.6/rustiphy-v0.1.6-x86_64-unknown-linux-gnu.tar.gz). No macOS binary.
+- Prebuilt binaries, version 0.1.7, with SHA-256 files: Windows x86_64 (https://github.com/truekiwwy/rustiphy/releases/download/v0.1.7/rustiphy-v0.1.7-x86_64-pc-windows-msvc.zip) and Linux x86_64 (https://github.com/truekiwwy/rustiphy/releases/download/v0.1.7/rustiphy-v0.1.7-x86_64-unknown-linux-gnu.tar.gz). No macOS binary.
 - Rust crates, version 0.1.6 on crates.io: rustiphy (the CLI, `cargo install rustiphy`), rustiphy-core, rustiphy-compact, rustiphy-llm and rustiphy-server.
 
 ## Benchmark

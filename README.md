@@ -91,7 +91,7 @@ The first launch registers the MCP server with your coding agents and lists each
 <details>
 <summary>Other ways to install</summary>
 
-Prebuilt binaries, without a Rust toolchain: [release 0.1.6](https://github.com/truekiwwy/rustiphy/releases/tag/v0.1.6) has Windows and Linux x86_64 archives with SHA-256 files. Extract one and put `rustiphy` on your `PATH`.
+Prebuilt binaries, without a Rust toolchain: [release 0.1.7](https://github.com/truekiwwy/rustiphy/releases/tag/v0.1.7) has Windows and Linux x86_64 archives with SHA-256 files. Extract one and put `rustiphy` on your `PATH`.
 
 From a clone:
 
