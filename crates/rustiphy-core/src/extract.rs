@@ -1,6 +1,6 @@
 //! Per-file symbol and reference extraction over tree-sitter syntax trees.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -15,10 +15,12 @@ use crate::scan::Stamp;
 use crate::values::{Frame, Values, is_constant_name};
 
 const MAX_SIGNATURE_CHARS: usize = 240;
+/// Generic bounds followed from one annotation: they can form a cycle.
+const MAX_BOUND_HOPS: usize = 8;
 
 /// Where a reference starts: a node of the same file, or a type named in a
 /// Rust `impl` block whose definition lives elsewhere.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RefSource {
     Local(usize),
     Named(String),
@@ -28,7 +30,7 @@ pub enum RefSource {
 /// module path (`auth` in `auth::verify`), used to disambiguate targets.
 /// `member` marks a value receiver (`x.save()`) that may be an untyped local,
 /// as opposed to a path (`a::b`) or `self`/`this`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RawRef {
     pub source: RefSource,
     pub kind: EdgeKind,
@@ -131,6 +133,16 @@ pub(crate) struct Scope {
     types: Rc<HashMap<String, String>>,
     /// Fields of Rust structs and JavaScript classes: type name -> field -> type name.
     fields: Rc<HashMap<String, HashMap<String, String>>>,
+}
+
+/// Drops repeated references, keeping the first of each. Resolution builds a set
+/// of edges, so a repeat only costs memory and index size.
+fn dedup_refs(refs: &mut Vec<RawRef>) {
+    let mut seen = HashSet::with_capacity(refs.len());
+    let first: Vec<bool> = refs.iter().map(|r| seen.insert(r)).collect();
+    let mut first = first.into_iter();
+    refs.retain(|_| first.next() == Some(true));
+    refs.shrink_to_fit();
 }
 
 /// Extracts definitions and references from `src`. `path` must be the
@@ -385,6 +397,7 @@ pub(crate) fn extract_with(
                 bindings.apply(lang, &facts.nodes, &mut facts.refs);
                 // `f(user.name)` reads a property unless `user` is an import.
                 facts.refs.retain(|r| r.kind != EdgeKind::Uses || !r.member);
+                dedup_refs(&mut facts.refs);
                 imports::link_exports(&bindings, &mut facts.exports);
                 facts.exports.sort();
                 facts.exports.dedup();
@@ -886,12 +899,18 @@ fn js_field<'t>(n: Ts<'t>, src: &str) -> Option<(Ts<'t>, bool, String)> {
 
 /// The one named type of an annotation, `null` and `undefined` aside.
 fn js_type(n: Ts, src: &str) -> Option<String> {
+    bounded_js_type(n, src, MAX_BOUND_HOPS)
+}
+
+fn bounded_js_type(n: Ts, src: &str, hops: usize) -> Option<String> {
+    let inner = |n: Ts| bounded_js_type(n, src, hops);
     match n.kind() {
         "type_identifier" => match js_type_parameter(n, src) {
             // `T extends Base` has the members of `Base`.
             Some(parameter) => {
                 let bound = field(parameter, "constraint")?;
-                js_type(named_children(bound).first().copied()?, src)
+                let base = named_children(bound).first().copied()?;
+                bounded_js_type(base, src, hops.checked_sub(1)?)
             }
             None => short(text(n, src)),
         },
@@ -904,28 +923,29 @@ fn js_type(n: Ts, src: &str) -> Option<String> {
             match text(name, src) {
                 // These keep the members of their first argument.
                 "Pick" | "Omit" | "Partial" | "Required" | "Readonly" | "NonNullable"
-                | "Awaited" => js_type(argument()?, src),
+                | "Awaited" => inner(argument()?),
                 // The functions nested in a factory stand for the members of its result.
                 "ReturnType" => {
                     let query = argument().filter(|a| a.kind() == "type_query")?;
                     let factory = named_children(query).first().copied()?;
                     (factory.kind() == "identifier").then(|| short(text(factory, src)))?
                 }
-                _ => js_type(name, src),
+                _ => inner(name),
             }
         }
         "predefined_type" => {
             matches!(text(n, src), "string" | "number" | "boolean").then(|| text(n, src).to_owned())
         }
         "array_type" | "tuple_type" => Some("Array".to_owned()),
-        "parenthesized_type" => js_type(named_children(n).first().copied()?, src),
-        "nested_type_identifier" => js_type(field(n, "name")?, src),
+        "parenthesized_type" => inner(named_children(n).first().copied()?),
+        // A qualified name is never a generic parameter.
+        "nested_type_identifier" => short(text(field(n, "name")?, src)),
         "type_annotation" | "union_type" => {
             let mut types = named_children(n)
                 .into_iter()
                 .filter(|t| !matches!(text(*t, src), "null" | "undefined"));
             let one = types.next()?;
-            types.next().is_none().then(|| js_type(one, src))?
+            types.next().is_none().then(|| inner(one))?
         }
         _ => None,
     }
@@ -1237,6 +1257,24 @@ mod tests {
     fn run(path: &str, src: &str) -> FileFacts {
         let lang = Lang::from_path(path.as_ref()).unwrap();
         extract(path, lang, src).unwrap()
+    }
+
+    #[test]
+    fn repeated_references_are_kept_once() {
+        let f = run("a.rs", "fn f() { g(); g(); g(); }\nfn h() { g(); }\n");
+        let calls: Vec<String> = refs(&f, EdgeKind::Calls).into_iter().map(|c| c.0).collect();
+        assert_eq!(calls, ["f", "h"]);
+    }
+
+    #[test]
+    fn cyclic_generic_bounds_do_not_recurse_forever() {
+        for src in [
+            "const f = <Fields extends a.Fields>(x: Fields) => x.g();",
+            "function f<A extends B, B extends A>(x: A) { x.g(); }",
+            "function f<T extends Partial<T>>(x: T) { x.g(); }",
+        ] {
+            run("a.ts", src);
+        }
     }
 
     fn defs(f: &FileFacts) -> Vec<(NodeKind, &str)> {
@@ -1551,7 +1589,6 @@ export class Store {
                 ("Platinum", Some("sdk"), Some("/src/sdk"), false),
                 ("open", Some("Client"), None, true),
                 ("open", Some("Platinum"), Some("/src/sdk"), true),
-                ("open", Some("Client"), None, true),
                 ("fetch", Some("Client"), Some("demo/api"), true),
                 ("fetch", Some("Other"), None, true),
                 ("close", Some("Client"), None, true),
@@ -1659,7 +1696,6 @@ fn t(id: u8) {
                 "A::m uses A/NN",
                 "TABLE uses go",
                 "t calls each",
-                "t calls f",
                 "t calls f",
                 "t calls wrap!",
                 "t uses LIMIT",

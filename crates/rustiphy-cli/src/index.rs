@@ -50,8 +50,7 @@ pub fn load(root: &Path) -> Result<(CodeGraph, Option<GraphStore>)> {
                 // Without a graph, a reader falls through to an in-memory build:
                 // the owner is still writing its first index, or uses another schema.
                 if store.is_writable() {
-                    let scan = scan(root)?;
-                    let g = CodeGraph::from_scan(&scan);
+                    let g = CodeGraph::take_scan(&mut scan(root)?);
                     store.save_full_graph(&g, root)?;
                     return Ok((g, Some(store)));
                 }
@@ -59,6 +58,5 @@ pub fn load(root: &Path) -> Result<(CodeGraph, Option<GraphStore>)> {
             Err(e) => eprintln!("[rustiphy] index unavailable ({e}), building in memory"),
         }
     }
-    let scan = scan(root)?;
-    Ok((CodeGraph::from_scan(&scan), None))
+    Ok((CodeGraph::take_scan(&mut scan(root)?), None))
 }

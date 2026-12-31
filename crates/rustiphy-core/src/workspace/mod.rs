@@ -762,12 +762,13 @@ fn open_repo(config: &RepoConfig) -> Result<(Repo, usize, Vec<String>), CoreErro
             (graph, report.changed.len(), report.errors)
         }
         None => {
-            let scan = scan::scan(root)?;
-            let graph = CodeGraph::from_scan(&scan);
+            let mut scan = scan::scan(root)?;
+            let graph = CodeGraph::take_scan(&mut scan);
             if store.is_writable() {
                 store.save_full_graph(&graph, root)?;
             }
-            (graph, scan.files.len(), scan.errors)
+            let files = graph.files().count();
+            (graph, files, scan.errors)
         }
     };
     let exclude = excludes(root, &config.exclude)?;

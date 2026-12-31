@@ -27,7 +27,7 @@ use crate::model::{Node, NodeKind};
 use crate::scan::{Skipped, Stamp};
 
 /// Bump when a record layout or the resolution rules change; older indexes are then rebuilt.
-pub const SCHEMA_VERSION: &str = "12";
+pub const SCHEMA_VERSION: &str = "13";
 
 pub(crate) const META: TableDefinition<&str, &str> = TableDefinition::new("meta");
 const FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("files");
@@ -461,6 +461,8 @@ impl GraphStore {
         else {
             return Ok(None);
         };
+        // Freed before resolution, which is where loading peaks.
+        drop(node_data);
         let mut g = CodeGraph::restore(parts, &communities);
         g.extracted_with = languages.unwrap_or_default();
         g.skipped = skipped;

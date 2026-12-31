@@ -34,15 +34,15 @@ pub async fn run(path: &Path) -> Result<()> {
             g
         }
         None => {
-            let scan = scan::scan(&root)?;
+            let mut scan = scan::scan(&root)?;
             for e in &scan.errors {
                 eprintln!("[watch] skipped: {e}");
             }
-            let g = CodeGraph::from_scan(&scan);
+            let g = CodeGraph::take_scan(&mut scan);
             store.save_full_graph(&g, &root)?;
             println!(
                 "[watch] indexed {} files ({} nodes, {} edges) in {}",
-                scan.files.len(),
+                g.files().count(),
                 g.graph().node_count(),
                 g.graph().edge_count(),
                 ms(started)

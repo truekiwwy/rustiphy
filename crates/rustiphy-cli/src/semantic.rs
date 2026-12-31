@@ -91,15 +91,15 @@ pub async fn build(path: &Path, semantic: bool, llm: &LlmArgs) -> Result<()> {
                 "another rustiphy process is creating {}, or uses another version of it",
                 db.display()
             );
-            let scan = scan(&root)?;
+            let mut scan = scan(&root)?;
             for e in &scan.errors {
                 eprintln!("[build] skipped: {e}");
             }
-            let g = CodeGraph::from_scan(&scan);
+            let g = CodeGraph::take_scan(&mut scan);
             store.save_full_graph(&g, &root)?;
             println!(
                 "[build] indexed {} files ({} nodes, {} edges) in {:.1} ms",
-                scan.files.len(),
+                g.files().count(),
                 g.graph().node_count(),
                 g.graph().edge_count(),
                 ms(started)

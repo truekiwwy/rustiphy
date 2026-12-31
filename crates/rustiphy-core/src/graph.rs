@@ -340,8 +340,9 @@ pub struct CodeGraph {
     /// Language per node index, for resolution without re-parsing paths.
     langs: Vec<Lang>,
     pub(crate) files: BTreeMap<String, FileState>,
-    /// Name -> files whose refs mention it as target, hint or impl type.
-    referrers: HashMap<String, HashSet<String>>,
+    /// Name -> files whose refs mention it as target, hint or impl type. A
+    /// path is shared by all the names of its file.
+    referrers: HashMap<String, HashSet<Arc<str>>>,
     /// Exposed name -> Rust files re-exporting something under it. Other
     /// languages name the module they import from, so they need no index.
     exporters: HashMap<String, BTreeSet<String>>,
@@ -408,11 +409,22 @@ impl CodeGraph {
     /// [`Self::build`] for a scanned repository: later updates keep to its
     /// languages and remember the files it left out.
     pub fn from_scan(scan: &Scan) -> Self {
-        let mut g = Self::build(&scan.files);
-        g.extracted_with = scan.registry.fingerprint().to_owned();
-        g.registry = Arc::clone(&scan.registry);
-        g.skipped = scan.skipped.clone();
-        g
+        Self::build(&scan.files).adopt(scan)
+    }
+
+    /// [`Self::from_scan`] that empties `scan.files` instead of copying them,
+    /// which would double the peak memory of a build.
+    pub fn take_scan(scan: &mut Scan) -> Self {
+        let mut g = Self::assemble(std::mem::take(&mut scan.files));
+        g.communities = community::detect(&g);
+        g.adopt(scan)
+    }
+
+    fn adopt(mut self, scan: &Scan) -> Self {
+        self.extracted_with = scan.registry.fingerprint().to_owned();
+        self.registry = Arc::clone(&scan.registry);
+        self.skipped = scan.skipped.clone();
+        self
     }
 
     /// Rebuilds a graph from persisted facts, keeping stored communities.
@@ -431,7 +443,8 @@ impl CodeGraph {
         let node_count: usize = files.iter().map(|f| f.nodes.len()).sum();
         let ref_count: usize = files.iter().map(|f| f.refs.len()).sum();
         let mut g = Self {
-            graph: StableDiGraph::with_capacity(node_count, ref_count),
+            // Edges are reserved once resolved: far fewer than the references.
+            graph: StableDiGraph::with_capacity(node_count, 0),
             names: HashMap::with_capacity(node_count),
             free: HashSet::with_capacity(node_count / 4),
             langs: Vec::with_capacity(node_count),
@@ -458,7 +471,9 @@ impl CodeGraph {
                 })
                 .collect()
         };
-        g.edges.reserve(resolved.iter().map(|(_, s)| s.len()).sum());
+        let edge_count = resolved.iter().map(|(_, s)| s.len()).sum();
+        g.edges.reserve(edge_count);
+        g.graph.reserve_edges(edge_count);
         for (p, set) in resolved {
             for &e in &set {
                 g.inc(e);
@@ -847,6 +862,7 @@ impl CodeGraph {
     }
 
     fn add_referrers(&mut self, path: &str, refs: &[RawRef]) {
+        let shared: Arc<str> = path.into();
         let mut seen = HashSet::new();
         for name in refs.iter().flat_map(ref_names) {
             if !seen.insert(name) {
@@ -855,12 +871,12 @@ impl CodeGraph {
             match self.referrers.get_mut(name) {
                 Some(set) => {
                     if !set.contains(path) {
-                        set.insert(path.to_owned());
+                        set.insert(Arc::clone(&shared));
                     }
                 }
                 None => {
                     self.referrers
-                        .insert(name.to_owned(), HashSet::from([path.to_owned()]));
+                        .insert(name.to_owned(), HashSet::from([Arc::clone(&shared)]));
                 }
             }
         }
@@ -1043,19 +1059,20 @@ impl CodeGraph {
             .map(|&e| e.clone())
             .collect();
         let everything = affected.contains(STAR) || self.close_over_exports(&mut affected, &own);
-        let candidates: BTreeSet<&String> = if everything {
-            self.files.keys().collect()
+        let candidates: BTreeSet<&str> = if everything {
+            self.files.keys().map(String::as_str).collect()
         } else {
             let names = affected.iter();
             names
                 .filter_map(|n| self.referrers.get(n))
                 .flatten()
+                .map(|p| &**p)
                 .collect()
         };
         let redo: BTreeSet<String> = candidates
             .into_iter()
-            .filter(|p| p.as_str() != path && self.files.contains_key(p.as_str()))
-            .cloned()
+            .filter(|&p| p != path && self.files.contains_key(p))
+            .map(str::to_owned)
             .collect();
 
         // Edges touching vanishing nodes come only from `path` or from `redo`

@@ -71,8 +71,8 @@ fn rebuild(
     root: &Path,
 ) -> Result<SyncReport, CoreError> {
     let started = Instant::now();
-    let scan = scan(root)?;
-    let fresh = CodeGraph::from_scan(&scan);
+    let mut scan = scan(root)?;
+    let fresh = CodeGraph::take_scan(&mut scan);
     if let Some(store) = store.filter(|s| s.is_writable()) {
         store.replace(&fresh, root)?;
     }
